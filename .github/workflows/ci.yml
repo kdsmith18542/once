@@ -260,9 +260,8 @@ jobs:
                   assert data[4:8] == b"\x0c\x00\x00\x01", f"unexpected Mach-O CPU type: {data!r}"
           verified = pathlib.Path("artifacts/verified")
           verified.mkdir(parents=True, exist_ok=True)
-          (verified / "verified.txt").write_text(
-              f"target={target}\nversion={version}\nsha256={actual}\nexecuted={execute}\n",
-              encoding="utf-8",
+          (verified / "verified.txt").write_bytes(
+              f"target={target}\nversion={version}\nsha256={actual}\nexecuted={execute}\n".encode("utf-8")
           )
           print(f"verified {archive.name}: checksum, layout, VERSION and binary smoke OK")
           PY
@@ -317,7 +316,7 @@ jobs:
             if [ ! -f "$verified" ]; then
               echo "::error::Missing verification report for $target"
               status=1
-            elif ! grep -qxF "target=${target}" "$verified"; then
+            elif ! tr -d '\r' < "$verified" | grep -qxF "target=${target}"; then
               echo "::error::Verification report for $target names another target"
               status=1
             fi
