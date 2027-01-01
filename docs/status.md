@@ -4,7 +4,7 @@ Once is an experiment in early development. The front end covers much of the gra
 
 ## What works
 
-- `once build` compiles programs with functions, recursion, `let` variables, integers, strings, comparisons, `if`, `while` and `match` to a native object file.
+- `once build` compiles programs with functions, recursion, `let` and `var` variables, integers, floats, strings, comparisons, `if`, `while`, `break`, `continue` and `match` to a native object file.
 - Array reads are checked at run time, and an index outside the array stops the program.
 - `once parse`, `hir`, `typecheck`, `effects`, `linearity`, `regions` and `mir` show the result of each compiler stage.
 - The linearity check catches direct reuse of a linear value, and one that is never used.
@@ -16,9 +16,10 @@ Of the files in [`examples`](../examples), `hello_world.onc`, `simple_async.onc`
 
 Language and code generation:
 
-- A variable can't be assigned a new value, and there is no syntax for an array literal.
+- There is no syntax for an array literal, and array elements and struct fields can't be assigned to.
 - An `if` without an `else` can't return a value from the function.
-- `%` divides instead of giving the remainder. Integer division is unsigned, string `+` and `Float` values don't work, and `break` and `continue` do nothing.
+- `&&` and `||` always evaluate both sides.
+- String `+` doesn't work. `%` takes only `Int` values, and a `Float` can't be passed to a generic function.
 - There is no link step and no library for compiled programs to link to.
 - Regions are inferred, but compiled programs don't allocate or free memory with them.
 
