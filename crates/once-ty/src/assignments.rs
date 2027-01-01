@@ -156,6 +156,7 @@ impl<'a> AssignmentChecker<'a> {
                 self.expr(condition);
                 self.loop_body(body);
             }
+            HirExpr::Array { elements, .. } => elements.iter().for_each(|element| self.expr(element)),
             HirExpr::Index { base, index, .. } => {
                 self.expr(base);
                 self.expr(index);

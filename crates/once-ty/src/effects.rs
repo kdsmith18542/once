@@ -418,6 +418,14 @@ impl EffectChecker {
                 
                 Ok(self.union_effect_rows(coll_effects, body_effects))
             }
+            HirExpr::Array { elements, .. } => {
+                let mut effects = EffectRow::Empty;
+                for element in elements {
+                    let element_effects = self.check_expr(element)?;
+                    effects = self.union_effect_rows(effects, element_effects);
+                }
+                Ok(effects)
+            }
             HirExpr::Index { base, index, .. } => {
                 let base_effects = self.check_expr(base)?;
                 let index_effects = self.check_expr(index)?;

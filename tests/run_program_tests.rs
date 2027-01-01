@@ -25,8 +25,7 @@ long print(const char *s) { puts(s); fflush(stdout); return 0; }
 long once_runtime_load_length(long array) { return ((long *)array)[1]; }
 "#;
 
-/// Arrays have no literal syntax, so array tests call Once functions from C.
-/// The layout is a two-word header (the second word is the length), then the elements.
+/// Calls a Once function from C with an array. The layout is a two-word header (the second word is the length), then the elements.
 const ARRAY_MAIN_C: &str = r#"
 #include <stdio.h>
 #include <stdlib.h>
@@ -462,6 +461,15 @@ fn formatting_keeps_operators_and_literals() {
     }
 }
 
+#[test]
+fn formatting_keeps_array_literals_apart_from_the_statement_before() {
+    let parse = |source: &str| OnceParser::parse(Lexer::new(source).collect()).unwrap();
+    let formatted = format_program(&parse("fn f() -> [Int; 2] { print(\"a\"); [1, -2,] } fn g() -> Int { f(); -1 }"));
+    assert!(formatted.contains("print(\"a\");\n    [1, -2]\n"), "{formatted}");
+    assert!(formatted.contains("f();\n    -1\n"), "{formatted}");
+    assert_eq!(format_program(&parse(&formatted)), formatted);
+}
+
 // Assignment
 
 #[test]
@@ -600,7 +608,7 @@ fn break_and_continue_apply_to_the_innermost_loop() {
 
 #[test]
 fn leaving_a_using_block_drops_its_value() {
-    for keyword in ["break", "continue"] {
+    for keyword in ["break", "continue", "return 0"] {
         let source = format!(
             "fn main() -> Int {{ while true {{ using a = 1 {{ using b = 2 {{ {keyword} }} }} }} return 0 }}"
         );
@@ -615,7 +623,7 @@ fn leaving_a_using_block_drops_its_value() {
                 [
                     MirOp::Drop { location: MirLocation::Local(1) },
                     MirOp::Drop { location: MirLocation::Local(0) },
-                    MirOp::Jump { .. }
+                    MirOp::Jump { .. } | MirOp::Return { .. }
                 ]
             ),
             "{:?}", &ops[first_drop..]

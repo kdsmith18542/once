@@ -156,7 +156,7 @@ impl Optimizer {
                 }
                 changed
             }
-            HirExpr::Call { args, .. } => {
+            HirExpr::Call { args, .. } | HirExpr::Array { elements: args, .. } => {
                 let mut changed = false;
                 for arg in args {
                     changed |= self.constant_fold_expr(arg);
@@ -291,7 +291,9 @@ impl Optimizer {
         for stmt in &func.body.statements {
             match &stmt.op {
                 MirOp::Return { value: Some(v) } => { used_locations.insert(v.clone()); }
-                MirOp::Call { args, .. } => { for a in args { used_locations.insert(a.clone()); } }
+                MirOp::Call { args, .. } | MirOp::MakeArray { elements: args, .. } => {
+                    for a in args { used_locations.insert(a.clone()); }
+                }
                 MirOp::BinOp { left, right, .. } => { used_locations.insert(left.clone()); used_locations.insert(right.clone()); }
                 MirOp::Neg { value, .. } => { used_locations.insert(value.clone()); }
                 MirOp::Branch { condition, .. } => { used_locations.insert(condition.clone()); }
@@ -312,6 +314,7 @@ impl Optimizer {
                 MirOp::BinOp { dest, .. } => Some(dest.clone()),
                 MirOp::Neg { dest, .. } => Some(dest.clone()),
                 MirOp::Call { result, .. } => Some(result.clone()),
+                MirOp::MakeArray { dest, .. } => Some(dest.clone()),
                 MirOp::Move { to, .. } => Some(to.clone()),
                 MirOp::ChannelRecv { result, .. } => Some(result.clone()),
                 MirOp::SpawnTask { result, .. } => Some(result.clone()),

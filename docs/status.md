@@ -4,10 +4,14 @@ Once is an experiment in early development. The front end covers much of the gra
 
 ## What works
 
-- `once build` compiles programs with functions, recursion, `let` and `var` variables, integers, floats, strings, comparisons, `if`, `while`, `break`, `continue` and `match` to an executable or an object file.
+- `once build` compiles programs with functions, recursion, `let` and `var` variables, integers, floats, strings, arrays, comparisons, `if`, `while`, `for`, `break`, `continue` and `match` to an executable or an object file.
 - `once run` compiles a program and runs it. Programs run on Linux, macOS and Windows.
 - `print` writes a line of text. `show` turns an `Int`, `Float`, `Bool` or `Str` into text, as in `print(show(42))`.
 - The exit code is the value of `main`, or 0 when `main` returns `Unit`. `main` takes no parameters.
+- `return` leaves a function from anywhere in its body.
+- `&&` and `||` evaluate the right side only when the left side doesn't decide the result.
+- `+` joins two strings, and `==` and `!=` compare strings by their characters.
+- `[1, 2, 3]` makes an array. Its type is `[Int; 3]`, and arrays of different lengths have different types.
 - Array reads are checked at run time, and an index outside the array stops the program.
 - `once parse`, `hir`, `typecheck`, `effects`, `linearity`, `regions` and `mir` show the result of each compiler stage.
 - The linearity check catches direct reuse of a linear value, and one that is never used.
@@ -19,13 +23,15 @@ Of the files in [`examples`](../examples), `hello_world.onc`, `simple_async.onc`
 
 Language and code generation:
 
-- There is no syntax for an array literal, and array elements and struct fields can't be assigned to.
-- An `if` without an `else` can't return a value from the function.
-- `&&` and `||` always evaluate both sides.
-- String `+` doesn't work. `%` takes only `Int` values, and a `Float` can't be passed to a generic function.
+- Array elements and struct fields can't be assigned to. Arrays can't be compared, joined or shown.
+- Strings can't be ordered with `<` or `>`.
+- `return` is a statement, so a `match` arm needs braces around it: `0 => { return 1 }`.
+- `+`, `-`, `*` and `/` don't work on values of a type parameter. `+`, `==` and `!=` need an operand whose type is known, so a parameter may need a type annotation.
+- A `match` on numbers or strings isn't checked for missing cases unless every arm returns.
+- `%` takes only `Int` values, and a `Float` can't be passed to a generic function.
 - `print` and `show` are functions. There are no methods, so `value.show()` from the specification doesn't work.
 - Programs can't read input or files, and can't use tasks or channels.
-- Regions are inferred, but compiled programs don't allocate or free memory with them. The text that `show` makes is never freed.
+- Regions are inferred, but compiled programs don't allocate or free memory with them. Arrays and the text that `+` and `show` make are never freed.
 
 Checks:
 

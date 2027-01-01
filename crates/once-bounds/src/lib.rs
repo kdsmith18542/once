@@ -178,7 +178,7 @@ impl BoundsChecker {
                 self.check_expr(left)?;
                 self.check_expr(right)?;
             }
-            HirExpr::Call { function: _, args, .. } => {
+            HirExpr::Call { args, .. } | HirExpr::Array { elements: args, .. } => {
                 for arg in args {
                     self.check_expr(arg)?;
                 }

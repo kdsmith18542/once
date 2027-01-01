@@ -107,6 +107,11 @@ fn check_dead_code(hir: &HirProgram, warnings: &mut Vec<LintWarning>) {
                 collect_calls_in_expr(condition, called);
                 collect_calls(body, called);
             }
+            HirExpr::Array { elements, .. } => {
+                for element in elements {
+                    collect_calls_in_expr(element, called);
+                }
+            }
             HirExpr::Index { base, index, .. } => {
                 collect_calls_in_expr(base, called);
                 collect_calls_in_expr(index, called);
@@ -208,6 +213,11 @@ fn check_unused_imports(hir: &HirProgram, warnings: &mut Vec<LintWarning>) {
             HirExpr::While { condition, body, .. } => {
                 collect_idents_in_expr(condition, used);
                 collect_idents(body, used);
+            }
+            HirExpr::Array { elements, .. } => {
+                for element in elements {
+                    collect_idents_in_expr(element, used);
+                }
             }
             HirExpr::Index { base, index, .. } => {
                 collect_idents_in_expr(base, used);
@@ -314,6 +324,11 @@ fn check_unused_variables(hir: &HirProgram, warnings: &mut Vec<LintWarning>) {
                 HirExpr::While { condition, body, .. } => {
                     collect_idents_in_expr_light(condition, used);
                     collect_uses_in_block(body, used);
+                }
+                HirExpr::Array { elements, .. } => {
+                    for element in elements {
+                        collect_idents_in_expr_light(element, used);
+                    }
                 }
                 HirExpr::Index { base, index, .. } => {
                     collect_idents_in_expr_light(base, used);
@@ -657,6 +672,11 @@ fn collect_calls_in_expr_lint(expr: &HirExpr, called: &mut HashSet<String>) {
         HirExpr::While { condition, body, .. } => {
             collect_calls_in_expr_lint(condition, called);
             collect_calls_in_body(body, called);
+        }
+        HirExpr::Array { elements, .. } => {
+            for element in elements {
+                collect_calls_in_expr_lint(element, called);
+            }
         }
         HirExpr::Index { base, index, .. } => {
             collect_calls_in_expr_lint(base, called);

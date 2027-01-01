@@ -310,6 +310,11 @@ impl RegionSolver {
                 });
                 self.generate_block_constraints(body, subregion)?;
             }
+            HirExpr::Array { elements, .. } => {
+                for element in elements {
+                    self.generate_expr_constraints(element, region.clone())?;
+                }
+            }
             HirExpr::Index { base, index, .. } => {
                 self.generate_expr_constraints(base, region.clone())?;
                 self.generate_expr_constraints(index, region)?;
