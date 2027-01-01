@@ -1,89 +1,206 @@
 name: release
 
-# Builds the once command for each platform. A version tag such as v0.1.0 also publishes the archives as a GitHub
-# prerelease. A pull request that changes this file only builds them. docs/development.md has the steps.
+# Manual release workflow. It publishes exactly the archives that CI built,
+# packaged and verified for the newest push to main; nothing is rebuilt here.
+# Leave publish unticked to rehearse every check without creating a tag or
+# release.
 on:
-  push:
-    tags: ["v*"]
-  pull_request:
-    paths: [.github/workflows/release.yml]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, e.g. 0.1.0; must match Cargo.toml workspace version
+        required: true
+        type: string
+      publish:
+        description: Create the tag and GitHub prerelease (false rehearses checks only)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 concurrency:
-  group: release-${{ github.ref }}
+  group: once-release
+  cancel-in-progress: false
+
+env:
+  VERSION: ${{ inputs.version }}
 
 jobs:
-  build:
-    name: build ${{ matrix.target }}
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-          - target: x86_64-pc-windows-msvc
-            os: windows-latest
-          # Both Mac builds use an Intel Mac; ci.yml says why.
-          - target: x86_64-apple-darwin
-            os: macos-26-intel
-          - target: aarch64-apple-darwin
-            os: macos-26-intel
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
+  check:
+    name: Check CI-built release artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      run: ${{ steps.ci.outputs.run }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Use the latest stable Rust
-        run: |
-          rustup toolchain install stable --profile minimal --no-self-update
-          rustup default stable
-          rustup target add ${{ matrix.target }}
-      - name: Check that the tag matches the version
-        if: github.ref_type == 'tag'
-        run: |
-          version=$(cargo metadata --locked --no-deps --format-version 1 | jq -r '.packages[] | select(.name == "once-cli").version')
-          if [ "$GITHUB_REF_NAME" != "v$version" ]; then echo "::error::The tag is $GITHUB_REF_NAME, but Cargo.toml has $version."; exit 1; fi
-      - name: Build
-        run: cargo build --release --locked -p once-cli --target ${{ matrix.target }}
-      - name: Make the archive
-        run: |
-          dir=once-${{ matrix.target }}
-          mkdir "$dir"
-          cp README.md LICENSE-MIT LICENSE-APACHE "$dir"
-          if [ "$RUNNER_OS" = Windows ]; then
-            cp target/${{ matrix.target }}/release/once.exe "$dir"
-            7z a "$dir.zip" "$dir"
-          else
-            cp target/${{ matrix.target }}/release/once "$dir"
-            tar -czf "$dir.tar.gz" "$dir"
-          fi
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: once-${{ matrix.target }}
-          path: |
-            once-*.tar.gz
-            once-*.zip
-          if-no-files-found: error
 
-  publish:
-    name: publish the release
-    needs: build
-    if: github.ref_type == 'tag'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: archives
-          merge-multiple: true
-      - name: Create the release
+      - name: Find the CI run that tested this commit
+        id: ci
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          cd archives
-          sha256sum once-* > SHA256SUMS
-          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag --prerelease --generate-notes --title "Once $GITHUB_REF_NAME" once-* SHA256SUMS
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          if ! [[ "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-z.]+)?$ ]]; then
+            fail "$VERSION is not a version number."
+          fi
+          version=$(sed -n '/^\[workspace.package\]/,/^\[/ s/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)
+          test -n "$version" || fail "Could not read workspace.package.version from Cargo.toml."
+          if [ "$VERSION" != "$version" ]; then
+            fail "VERSION=$VERSION does not match workspace version $version in Cargo.toml. Bump the version first."
+          fi
+          default_branch=$(gh api "repos/$GITHUB_REPOSITORY" --jq .default_branch)
+          if [ "$GITHUB_REF" != "refs/heads/$default_branch" ]; then
+            fail "Releases are made from the default branch ($default_branch), not $GITHUB_REF."
+          fi
+          run=$(gh run list -R "$GITHUB_REPOSITORY" -w ci.yml -b "$default_branch" -e push -c "$GITHUB_SHA" -s success -L 1 --json databaseId --jq '.[].databaseId')
+          if [ -z "$run" ]; then
+            fail "ci.yml has not passed on $default_branch for $GITHUB_SHA. Wait for CI or rerun it."
+          fi
+          if ! grep -qF "$VERSION" CHANGELOG.md && ! grep -qF "## Unreleased" CHANGELOG.md; then
+            fail "CHANGELOG.md has no entry for $VERSION."
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: once-dist-*
+          path: dist
+          merge-multiple: true
+          run-id: ${{ steps.ci.outputs.run }}
+          github-token: ${{ github.token }}
+
+      - name: Verify packages, checksums and tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CI_RUN: ${{ steps.ci.outputs.run }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
+            suffix=".tar.gz"
+            case "$target" in
+              *windows*) suffix=".zip" ;;
+            esac
+            archive="once-${target}${suffix}"
+            test -f "dist/$archive" || fail "Missing release archive $archive."
+            test -f "dist/$archive.sha256" || fail "Missing checksum for $archive."
+            (cd dist && sha256sum -c "$archive.sha256") || fail "Checksum mismatch for $archive."
+            ROOT="once-${target}" VERSION="$VERSION" python3 - "$archive" <<'PY'
+          import os
+          import pathlib
+          import sys
+          import tarfile
+          import zipfile
+
+          archive = pathlib.Path("dist") / sys.argv[1]
+          root = os.environ["ROOT"]
+          version = os.environ["VERSION"]
+          suffix = ".zip" if archive.name.endswith(".zip") else ".tar.gz"
+          if suffix == ".zip":
+              with zipfile.ZipFile(archive) as bundle:
+                  names = set(bundle.namelist())
+          else:
+              with tarfile.open(archive, "r:gz") as bundle:
+                  names = set(bundle.getnames())
+          exe = "once.exe" if "windows" in archive.name else "once"
+          required = {
+              f"{root}/{exe}",
+              f"{root}/README.md",
+              f"{root}/LICENSE-MIT",
+              f"{root}/LICENSE-APACHE",
+              f"{root}/CHANGELOG.md",
+              f"{root}/VERSION",
+          }
+          missing = required - names
+          if missing:
+              raise SystemExit(f"{archive.name} is missing {sorted(missing)}")
+          if suffix == ".zip":
+              with zipfile.ZipFile(archive) as bundle:
+                  data = bundle.read(f"{root}/VERSION")
+          else:
+              with tarfile.open(archive, "r:gz") as bundle:
+                  handle = bundle.extractfile(f"{root}/VERSION")
+                  if handle is None:
+                      raise SystemExit(f"{archive.name} has no readable VERSION")
+                  data = handle.read()
+          if data.decode("utf-8").strip() != version:
+              raise SystemExit(f"{archive.name} VERSION does not match {version}")
+          print(f"verified {archive.name}")
+          PY
+          done
+          (cd dist && cat ./*.sha256 | sort -k2 > SHA256SUMS && sha256sum -c SHA256SUMS) || fail "Combined SHA256SUMS verification failed."
+          tag="v$VERSION"
+          refs=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$tag" --jq '.[].ref')
+          if grep -qxF "refs/tags/$tag" <<< "$refs"; then
+            fail "The tag $tag already exists."
+          fi
+          mkdir -p release
+          cp dist/SHA256SUMS release/SHA256SUMS
+          {
+            echo "## Once v$VERSION"
+            echo
+            echo "Built from commit $GITHUB_SHA and tested by [CI run $CI_RUN]($GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$CI_RUN)."
+            echo
+            echo '```'
+            cat dist/SHA256SUMS
+            echo '```'
+            echo
+            echo "Prerelease from CI-tested archives; install a linker and run \`once build\` or \`once run\`."
+          } > release/notes.md
+          cat release/notes.md >> "$GITHUB_STEP_SUMMARY"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-metadata
+          path: release
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub prerelease
+    needs: check
+    if: inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: once-dist-*
+          path: dist
+          merge-multiple: true
+          run-id: ${{ needs.check.outputs.run }}
+          github-token: ${{ github.token }}
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-metadata
+          path: release
+
+      - name: Verify checksums and create the prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          fail() { echo "::error::$1"; exit 1; }
+          (cd dist && sha256sum -c ../release/SHA256SUMS) || fail "Release checksum verification failed."
+          files=()
+          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
+            suffix=".tar.gz"
+            case "$target" in
+              *windows*) suffix=".zip" ;;
+            esac
+            archive="once-${target}${suffix}"
+            (cd dist && sha256sum -c "$archive.sha256") || fail "Checksum mismatch for $archive."
+            files+=("dist/$archive" "dist/$archive.sha256")
+          done
+          gh release create "v$VERSION" -R "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --prerelease --title "Once v$VERSION" --notes-file release/notes.md \
+            "${files[@]}" "release/SHA256SUMS"

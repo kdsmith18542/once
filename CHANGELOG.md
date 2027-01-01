@@ -4,6 +4,8 @@ Once has no releases yet.
 
 ## Unreleased
 
+- CI packages the compiler for Linux x64, Windows x64, macOS x64 and macOS ARM64 on every run, verifies checksums and archive contents and smoke-tests packaged binaries on native platforms. A nightly Apple silicon workflow tests and packages `aarch64-apple-darwin`.
+- Releases are created manually from the CI-built, CI-tested archives for the current `main` commit after checking the version and tag; pushing a tag alone no longer builds or publishes a release.
 - The compiler pipeline: lexer, parser, name resolution, type and effect checking, linearity checking, region inference, MIR and Cranelift code generation for small programs. Tests compile, link and run programs.
 - `once run` runs the program, and `once build` makes an executable. Both link with the system's linker, on Linux, macOS and Windows.
 - `print` comes with Once, and `show` turns a number or a `Bool` into text.

@@ -40,6 +40,10 @@ coverage/
 /book/
 /docs/_build/
 
+# Python
+__pycache__/
+*.pyc
+
 # Temporary files
 *.tmp
 *.temp
