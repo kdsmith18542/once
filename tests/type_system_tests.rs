@@ -150,6 +150,7 @@ fn test_polymorphic_identity() {
                                 span: None,
                             },
                             is_linear: false,
+                            mutable: false,
                             span: None,
                         }),
                         HirStmt::Let(HirLetStmt {
@@ -161,6 +162,7 @@ fn test_polymorphic_identity() {
                                 span: None,
                             },
                             is_linear: false,
+                            mutable: false,
                             span: None,
                         }),
                         HirStmt::Return(HirReturnStmt { value: None, span: None }),

@@ -435,6 +435,22 @@ impl LinearityChecker {
                 }
                 Ok(())
             }
+            HirExpr::Unary { operand, .. } => self.check_expr_with_env(operand, env),
+            HirExpr::Binary { left, op: HirBinaryOp::Assign, right, .. } => {
+                self.check_expr_with_env(right, env)?;
+                // Writing a variable does not use its value
+                if let HirExpr::Ident(name, _) = left.as_ref() {
+                    let holds_resource = env.variables.get(name)
+                        .map_or(false, |usage| usage.linearity != Linearity::NonLinear);
+                    if holds_resource {
+                        self.errors.push(LinearityError::ResourceNotConsumed(
+                            format!("assigning to '{}' would discard its current value", name)
+                        ));
+                        return Err(self.errors.clone());
+                    }
+                }
+                Ok(())
+            }
             HirExpr::Binary { left, op: _, right, .. } => {
                 self.check_expr_with_env(left, env)?;
                 self.check_expr_with_env(right, env)?;

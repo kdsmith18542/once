@@ -253,6 +253,7 @@ pub enum Expr {
     Ident(String, Option<Span>),
     Call { function: String, args: Vec<Expr>, span: Option<Span> },
     Binary { left: Box<Expr>, op: BinaryOp, right: Box<Expr>, span: Option<Span> },
+    Unary { op: UnaryOp, operand: Box<Expr>, span: Option<Span> },
     Block(Block, Option<Span>),
     If {
         condition: Box<Expr>,
@@ -323,10 +324,19 @@ pub enum Pattern {
 /// Binary operators
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum BinaryOp {
-    Add, Sub, Mul, Div,
+    Add, Sub, Mul, Div, Rem,
     Eq, Ne, Lt, Le, Gt, Ge,
     And, Or,
+    /// Assignment to a variable. The left operand is always an identifier.
     Assign,
+    /// Compound assignment, such as `+=`
+    AddAssign, SubAssign, MulAssign, DivAssign, RemAssign,
+}
+
+/// Unary operators
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum UnaryOp {
+    Neg,
 }
 
 /// Literals
@@ -1526,7 +1536,24 @@ Ok(ReturnStmt { value, span: Some(start_span) })
 
     #[inline(never)]
     fn parse_expr(tokens: &mut std::iter::Peekable<std::vec::IntoIter<TokenWithSpan>>) -> Result<Expr, String> {
-        Self::parse_pipeline_expr(tokens)
+        let span = tokens.peek().map(|t| Span::from(t.span));
+        let target = Self::parse_pipeline_expr(tokens)?;
+        let op = match tokens.peek().map(|t| &t.token) {
+            Some(Token::Assign) => BinaryOp::Assign,
+            Some(Token::PlusEq) => BinaryOp::AddAssign,
+            Some(Token::MinusEq) => BinaryOp::SubAssign,
+            Some(Token::StarEq) => BinaryOp::MulAssign,
+            Some(Token::SlashEq) => BinaryOp::DivAssign,
+            Some(Token::PercentEq) => BinaryOp::RemAssign,
+            _ => return Ok(target),
+        };
+        tokens.next(); // consume the operator
+        if !matches!(target, Expr::Ident(..)) {
+            return Err("Expected a variable name on the left of an assignment".to_string());
+        }
+        // Assignment is right-associative
+        let value = Self::parse_expr(tokens)?;
+        Ok(Expr::Binary { left: Box::new(target), op, right: Box::new(value), span })
     }
 
     // Precedence level 1: Pipeline |>
@@ -1703,7 +1730,7 @@ Ok(ReturnStmt { value, span: Some(start_span) })
                     Token::Percent => {
                         tokens.next();
                         let right = Self::parse_prefix_expr(tokens)?;
-                        left = Expr::Binary { left: Box::new(left), op: BinaryOp::Div, right: Box::new(right), span: None };
+                        left = Expr::Binary { left: Box::new(left), op: BinaryOp::Rem, right: Box::new(right), span: None };
                         continue;
                     }
                     _ => {}
@@ -1721,13 +1748,7 @@ Ok(ReturnStmt { value, span: Some(start_span) })
                 Token::Minus => {
                     tokens.next();
                     let expr = Self::parse_prefix_expr(tokens)?;
-                    // Represent negation as 0 - expr
-                    Ok(Expr::Binary {
-                        left: Box::new(Expr::Literal(Literal::Int(0), None)),
-                        op: BinaryOp::Sub,
-                        right: Box::new(expr),
-                        span: None,
-                    })
+                    Ok(Expr::Unary { op: UnaryOp::Neg, operand: Box::new(expr), span: None })
                 }
                 Token::Bang => {
                     tokens.next();

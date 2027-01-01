@@ -3,7 +3,7 @@
 //! The HIR is a desugared, name-resolved representation of Once source code.
 //! It serves as the input to type checking and subsequent compiler passes.
 
-use once_parse::{Program, Item, FnDecl, LetDecl, GoalDecl, Type, Expr, Stmt, Block, BinaryOp, Literal};
+use once_parse::{Program, Item, FnDecl, LetDecl, GoalDecl, Type, Expr, Stmt, Block, BinaryOp, UnaryOp, Literal};
 mod import_resolver;
 use indexmap::IndexMap;
 use import_resolver::ImportResolver;
@@ -193,6 +193,8 @@ pub struct HirLetStmt {
     pub type_annotation: Option<HirType>,
     pub value: HirExpr,
     pub is_linear: bool,
+    /// Declared with `var`, so it can be assigned to
+    pub mutable: bool,
     pub span: Option<HirSpan>,
 }
 
@@ -220,6 +222,7 @@ pub enum HirExpr {
     Ident(String, Option<HirSpan>),
     Call { function: String, args: Vec<HirExpr>, span: Option<HirSpan> },
     Binary { left: Box<HirExpr>, op: HirBinaryOp, right: Box<HirExpr>, span: Option<HirSpan> },
+    Unary { op: HirUnaryOp, operand: Box<HirExpr>, span: Option<HirSpan> },
     Block(HirBlock, Option<HirSpan>),
     If {
         condition: Box<HirExpr>,
@@ -289,10 +292,17 @@ pub enum HirPattern {
 /// Resolved binary operators
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum HirBinaryOp {
-    Add, Sub, Mul, Div,
+    Add, Sub, Mul, Div, Rem,
     Eq, Ne, Lt, Le, Gt, Ge,
     And, Or,
+    /// Assignment to a variable. The left operand is always an identifier.
     Assign,
+}
+
+/// Resolved unary operators
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum HirUnaryOp {
+    Neg,
 }
 
 /// Resolved literals
@@ -622,6 +632,7 @@ fn resolve_stmt(&mut self, stmt: Stmt) -> HirStmt {
                     type_annotation: hir_ty,
                     value: self.resolve_expr(let_stmt.value),
                     is_linear,
+                    mutable: let_stmt.mutable,
                     span: let_stmt.span
                         .map(|s| HirSpan::from(s)),
                 })
@@ -663,13 +674,25 @@ fn resolve_stmt(&mut self, stmt: Stmt) -> HirStmt {
             }
             Expr::Binary { left, op, right, span } => {
                 let hir_span = span.map(|s| HirSpan::from(s));
-                HirExpr::Binary {
-                    left: Box::new(self.resolve_expr(*left)),
-                    op: self.resolve_binary_op(op),
-                    right: Box::new(self.resolve_expr(*right)),
-                    span: hir_span,
+                let left = self.resolve_expr(*left);
+                let mut right = self.resolve_expr(*right);
+                let (op, compound_op) = self.resolve_binary_op(op);
+                // `x += y` is `x = x + y`
+                if let Some(compound_op) = compound_op {
+                    right = HirExpr::Binary {
+                        left: Box::new(left.clone()),
+                        op: compound_op,
+                        right: Box::new(right),
+                        span: hir_span,
+                    };
                 }
+                HirExpr::Binary { left: Box::new(left), op, right: Box::new(right), span: hir_span }
             }
+            Expr::Unary { op: UnaryOp::Neg, operand, span } => HirExpr::Unary {
+                op: HirUnaryOp::Neg,
+                operand: Box::new(self.resolve_expr(*operand)),
+                span: span.map(|s| HirSpan::from(s)),
+            },
             Expr::Block(block, span) => {
                 let hir_span = span.map(|s| HirSpan::from(s));
                 HirExpr::Block(self.resolve_block(block), hir_span)
@@ -786,12 +809,14 @@ fn resolve_stmt(&mut self, stmt: Stmt) -> HirStmt {
         }
     }
 
-    fn resolve_binary_op(&mut self, op: BinaryOp) -> HirBinaryOp {
-        match op {
+    /// Resolve an operator. A compound assignment gives `Assign` and the operator it applies.
+    fn resolve_binary_op(&mut self, op: BinaryOp) -> (HirBinaryOp, Option<HirBinaryOp>) {
+        let simple = match op {
             BinaryOp::Add => HirBinaryOp::Add,
             BinaryOp::Sub => HirBinaryOp::Sub,
             BinaryOp::Mul => HirBinaryOp::Mul,
             BinaryOp::Div => HirBinaryOp::Div,
+            BinaryOp::Rem => HirBinaryOp::Rem,
             BinaryOp::Eq => HirBinaryOp::Eq,
             BinaryOp::Ne => HirBinaryOp::Ne,
             BinaryOp::Lt => HirBinaryOp::Lt,
@@ -801,7 +826,13 @@ fn resolve_stmt(&mut self, stmt: Stmt) -> HirStmt {
             BinaryOp::And => HirBinaryOp::And,
             BinaryOp::Or => HirBinaryOp::Or,
             BinaryOp::Assign => HirBinaryOp::Assign,
-        }
+            BinaryOp::AddAssign => return (HirBinaryOp::Assign, Some(HirBinaryOp::Add)),
+            BinaryOp::SubAssign => return (HirBinaryOp::Assign, Some(HirBinaryOp::Sub)),
+            BinaryOp::MulAssign => return (HirBinaryOp::Assign, Some(HirBinaryOp::Mul)),
+            BinaryOp::DivAssign => return (HirBinaryOp::Assign, Some(HirBinaryOp::Div)),
+            BinaryOp::RemAssign => return (HirBinaryOp::Assign, Some(HirBinaryOp::Rem)),
+        };
+        (simple, None)
     }
 }
 

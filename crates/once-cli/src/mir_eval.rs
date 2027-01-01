@@ -11,6 +11,8 @@ pub enum MirEvalError {
     FunctionNotFound(String),
     #[error("Division by zero")]
     DivisionByZero,
+    #[error("Division overflow")]
+    DivisionOverflow,
 }
 
 pub struct MirEvaluator {
@@ -81,6 +83,16 @@ impl MirEvaluator {
                             "BinOp right operand {:?} not found", right
                         ))),
                     }
+                }
+                MirOp::Neg { value, dest } => {
+                    let result = match memory.get(value) {
+                        Some(MirValue::Int(n)) => MirValue::Int(n.wrapping_neg()),
+                        Some(MirValue::Float(n)) => MirValue::Float(-n),
+                        _ => return Err(MirEvalError::EvalError(format!(
+                            "Cannot negate {:?}", value
+                        ))),
+                    };
+                    memory.insert(dest.clone(), result);
                 }
                 MirOp::Return { value } => {
                     return match value {
@@ -156,7 +168,11 @@ impl MirEvaluator {
                 MirBinOp::Mul => Ok(MirValue::Int(a * b)),
                 MirBinOp::Div => {
                     if *b == 0 { return Err(MirEvalError::DivisionByZero); }
-                    Ok(MirValue::Int(a / b))
+                    a.checked_div(*b).map(MirValue::Int).ok_or(MirEvalError::DivisionOverflow)
+                }
+                MirBinOp::Rem => {
+                    if *b == 0 { return Err(MirEvalError::DivisionByZero); }
+                    Ok(MirValue::Int(a.wrapping_rem(*b)))
                 }
                 MirBinOp::Eq => Ok(MirValue::Bool(a == b)),
                 MirBinOp::Ne => Ok(MirValue::Bool(a != b)),
@@ -177,10 +193,7 @@ impl MirEvaluator {
                 MirBinOp::Add => Ok(MirValue::Float(a + b)),
                 MirBinOp::Sub => Ok(MirValue::Float(a - b)),
                 MirBinOp::Mul => Ok(MirValue::Float(a * b)),
-                MirBinOp::Div => {
-                    if *b == 0.0 { return Err(MirEvalError::DivisionByZero); }
-                    Ok(MirValue::Float(a / b))
-                }
+                MirBinOp::Div => Ok(MirValue::Float(a / b)),
                 MirBinOp::Eq => Ok(MirValue::Bool(a == b)),
                 MirBinOp::Ne => Ok(MirValue::Bool(a != b)),
                 MirBinOp::Lt => Ok(MirValue::Bool(a < b)),

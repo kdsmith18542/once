@@ -382,6 +382,7 @@ impl EffectChecker {
                 
                 Ok(self.union_effect_rows(arg_effects, call_effects))
             }
+            HirExpr::Unary { operand, .. } => self.check_expr(operand),
             HirExpr::Binary { left, op: _, right, .. } => {
                 let left_effects = self.check_expr(left)?;
                 let right_effects = self.check_expr(right)?;
