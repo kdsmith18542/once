@@ -1,177 +1,74 @@
 # Once
 
-**A modern systems programming language combining memory safety, performance, and simplicity.**
+[![CI](https://img.shields.io/github/actions/workflow/status/kdsmith18542/once/ci.yml?branch=main&label=CI)](https://github.com/kdsmith18542/once/actions/workflows/ci.yml?query=branch%3Amain)
+[![CodeQL](https://img.shields.io/github/actions/workflow/status/kdsmith18542/once/codeql.yml?branch=main&label=CodeQL)](https://github.com/kdsmith18542/once/actions/workflows/codeql.yml?query=branch%3Amain)
+[![License](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
+[![Rust](https://img.shields.io/badge/Rust-stable-dea584)](https://www.rust-lang.org/tools/install)
 
-Once is a systems language with region-based memory management — no garbage collector, no borrow checker. It provides automatic memory management through compile-time region inference, linear types for resource safety, and row-polymorphic effects for capability tracking.
+A systems programming language with inferred regions, linear types and tracked effects.
 
-[![License: MIT OR Apache-2.0](https://img.shields.io/badge/License-MIT%20OR%20Apache--2.0-blue)](./LICENSE)
-[![Rust](https://img.shields.io/badge/rust-edition%202021-orange)](./Cargo.toml)
+Once aims to make memory and resource safety a property of the language, with no garbage collector and no lifetimes in user code. The compiler is written in Rust and generates native code with [Cranelift](https://cranelift.dev/).
 
-## Features
+**Once is in early development.** The compiler turns small programs into object files, and most of the language isn't usable yet. [Status](docs/status.md) lists what works today.
 
-- **Region-based memory management** — Automatic allocation/deallocation via static lifetime inference. No GC pauses, no manual `malloc`/`free`.
-- **Linear types** — Resources tracked at compile time; use-after-free, double-free, and leaks prevented.
-- **Hindley-Milner type inference** — Full type inference with polymorphism. Annotate only where you want to.
-- **Row-polymorphic effects** — Track I/O, networking, spawning, and other side effects in the type system.
-- **Actor-based concurrency** — Isolated actors communicate via channels. Deterministic work-stealing scheduler with deadlock detection.
-- **Cranelift codegen** — Compiles to native machine code via Cranelift. Fast compilation, good runtime performance.
-- **LSP server** — IDE support with diagnostics, completion, hover, go-to-definition, rename, and code actions.
-- **Capability-aware linker** — Link-time enforcement of effect ceilings and type compatibility.
-- **WebAssembly support** — WASM Component Model output with PCC-lite validation.
+## Design
 
-## Quick Start
+- **Inferred regions.** The compiler works out how long each value lives and frees memory in bulk.
+- **Linear types.** A file or a socket must be used exactly once, so it can't leak or be closed twice.
+- **Tracked effects.** A function's type says whether it does I/O, uses the network or starts tasks.
+- **Message passing.** Tasks and actors own their data and talk through channels.
+- **Declared capabilities.** A package states which effects it needs, and the build rejects anything more.
 
-```bash
-# Build from source (requires Rust)
-git clone https://github.com/once-lang/once.git
+These are the goals of the [language specification](docs/spec/README.md), which is a draft. The [roadmap](docs/roadmap.md) shows the order of the work.
+
+## Quick start
+
+You need [Rust](https://www.rust-lang.org/tools/install) (stable) and a C compiler.
+
+```sh
+git clone https://github.com/kdsmith18542/once.git
 cd once
 cargo build --release
-
-# Compile a program
-echo 'fn main() -> Unit { print("Hello, Once!") }' > hello.onc
-./target/release/once build --input hello.onc
 ```
 
-## Language at a Glance
+Compile the example to an object file:
 
-```once
-// Functions with type inference
-fn greet(name: Str) -> Unit {
-    print("Hello, ".concat(name).concat("!"))
-}
-
-// Linear resources — must be consumed exactly once
-fn read_config() -> File {
-    let file = File.open("config.onc")
-    // Compiler ensures file is consumed
-    return file
-}
-
-// Actors with message-passing
-actor Counter {
-    state: Int
-
-    fn inc() -> Unit {
-        state = state + 1
-    }
-
-    fn get() -> Int {
-        return state
-    }
-}
-
-fn main() -> Unit {
-    let counter = spawn(Counter { 0 })
-    counter.send(Counter.inc)
-    let value = counter.send(Counter.get)
-    print("Count: " + value.to_str())
-}
+```sh
+./target/release/once build --input examples/hello_world.onc --output hello.o
 ```
 
-More examples in [`examples/`](./examples/).
+Once has no link step or standard library for compiled programs yet, so `print` has to come from C. On Linux x86-64:
 
-## Architecture
-
-The compiler is built as 21 modular Rust crates:
-
-```
-Source (.onc)
-    │
-    ▼
-┌──────────────┐   ┌──────────┐   ┌──────────┐
-│  once-lex    │ → │once-parse│ → │ once-hir │   Frontend
-│  (lexer)     │   │ (parser) │   │ (name IR)│
-└──────────────┘   └──────────┘   └──────────┘
-                                        │
-    ┌───────────────────────────────────┤
-    ▼                  ▼                ▼
-┌──────────┐   ┌──────────────┐  ┌──────────────┐
-│ once-ty  │   │ once-linear  │  │  once-rinf   │   Middle-end
-│ (types)  │   │ (linearity)  │  │  (regions)   │
-└──────────┘   └──────────────┘  └──────────────┘
-    │                  │                │
-    └──────────────────┼────────────────┘
-                       ▼
-              ┌──────────────┐   ┌──────────┐
-              │   once-mir   │ → │once-opt  │   IR + Optimize
-              │   (MIR IR)   │   │(optimize)│
-              └──────────────┘   └──────────┘
-                       │
-                       ▼
-           ┌───────────────────────┐
-           │    once-codegen       │   Backend
-           │    (Cranelift)        │
-           └───────────────────────┘
-                       │
-                       ▼
-                  Native .o
+```sh
+cat > print.c <<'EOF'
+#include <stdio.h>
+void print(const char *s) { puts(s); }
+EOF
+cc -no-pie hello.o print.c -o hello
+./hello
 ```
 
-Read the full architecture doc in [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md).
-
-## Repository Structure
-
-```
-once/
-├── crates/              # 21 compiler crates
-│   ├── once-lex/        # Lexer (logos)
-│   ├── once-parse/      # Recursive-descent parser
-│   ├── once-hir/        # High-level IR + name resolution
-│   ├── once-ty/         # HM type inference + effects
-│   ├── once-linear/     # Linear type checker
-│   ├── once-rinf/       # Region inference solver
-│   ├── once-mir/        # Mid-level IR + verifier
-│   ├── once-opt/        # Optimization passes
-│   ├── once-codegen/    # Cranelift code generation
-│   ├── once-runtime/    # Work-stealing runtime
-│   ├── once-actors/     # Actor model
-│   ├── once-std/        # Standard library
-│   ├── once-cli/        # CLI binary
-│   ├── once-build/      # Build system
-│   ├── once-lsp/        # Language Server Protocol
-│   ├── once-linker/     # Capability-aware linker
-│   ├── once-lockfile/   # Content-addressed lockfile
-│   ├── once-onceo/      # .onceo object format
-│   ├── once-wasm/       # WebAssembly support
-│   ├── once-explain/    # Diagnostic visualization
-│   └── once-bounds/     # Bounds checking proofs
-├── examples/            # Example Once programs
-├── tests/               # Test suite
-├── docs/                # Specifications & guides
-└── .github/             # CI/CD & templates
-```
-
-## Building & Testing
-
-```bash
-# Build
-cargo build --release
-
-# Run all tests
-cargo test
-
-# Test a specific crate
-cargo test -p once-parse
-
-# Lint
-cargo clippy --all-targets --all-features -- -D warnings
-
-# Format
-cargo fmt --all -- --check
-```
+This prints `Hello, Once!`.
 
 ## Documentation
 
-- [`docs/ARCHITECTURE.md`](./docs/ARCHITECTURE.md) — Compiler architecture
-- [`docs/USER_GUIDE.md`](./docs/USER_GUIDE.md) — Language user guide
-- [`docs/`](./docs/) — Language specifications (Parts 1–9)
-- [`CONTRIBUTING.md`](./CONTRIBUTING.md) — Contribution guide
-- [`CHANGELOG.md`](./CHANGELOG.md) — Release history
+| Page | Contents |
+| --- | --- |
+| [Status](docs/status.md) | what works today, and known limits |
+| [Command-line reference](docs/command-line.md) | every command of `once` |
+| [Roadmap](docs/roadmap.md) | what comes next |
+| [Language specification](docs/spec/README.md) | the draft design of the language, in nine parts |
+| [Architecture](docs/architecture.md) | the compiler's stages and crates |
+| [Development](docs/development.md) | building, testing, CI and releases |
 
 ## Contributing
 
-Contributions are welcome. See [`CONTRIBUTING.md`](./CONTRIBUTING.md) for the workflow and [`CODE_OF_CONDUCT.md`](./CODE_OF_CONDUCT.md) for community guidelines.
+See [CONTRIBUTING.md](CONTRIBUTING.md) and the [code of conduct](CODE_OF_CONDUCT.md).
+
+## Security
+
+Please report vulnerabilities privately. The [security policy](SECURITY.md) explains how.
 
 ## License
 
-Licensed under either of [MIT License](./LICENSE) or [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0), at your option.
+Licensed under either the [MIT License](LICENSE-MIT) or the [Apache License 2.0](LICENSE-APACHE), at your option.

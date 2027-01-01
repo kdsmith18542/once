@@ -200,9 +200,13 @@ impl Runtime {
     }
 
     pub fn create_group(&mut self) -> usize {
-        let mut inner = self.scheduler.inner.lock().unwrap();
-        let id = inner.next_task_id;
-        inner.next_task_id += 1;
+        // Release the lock before registering the group, because that takes it again.
+        let id = {
+            let mut inner = self.scheduler.inner.lock().unwrap();
+            let id = inner.next_task_id;
+            inner.next_task_id += 1;
+            id
+        };
         let group = Arc::new(Mutex::new(TaskGroup::new(id)));
         self.scheduler
             .register_group_membership(id, Arc::clone(&group));
