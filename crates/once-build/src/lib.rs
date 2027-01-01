@@ -1173,8 +1173,7 @@ impl BuildTool {
         match target.build_type {
             BuildType::Binary => {
                 for source in &target.sources {
-                    let mut cmd = std::process::Command::new("once");
-                    cmd.arg("build").arg("--input").arg(source);
+                    let mut cmd = Self::compile_command(source, &target.output_path)?;
 
                     if config.verbose {
                         println!("[parallel] Building: {:?}", cmd);
@@ -1217,15 +1216,21 @@ impl BuildTool {
         Ok(())
     }
 
+    /// The command that compiles a source file to an executable, with the `once` that is running.
+    fn compile_command(source: &Path, output: &Path) -> Result<std::process::Command, BuildError> {
+        if let Some(parent) = output.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.arg("build").arg("--input").arg(source).arg("--output").arg(output);
+        Ok(cmd)
+    }
+
     /// Build binary target by invoking the Once compiler on source files
     fn build_binary(&self, target: &BuildTarget) -> Result<(), BuildError> {
         for source in &target.sources {
             // Compile each source file using the Once CLI
-            let mut cmd = std::process::Command::new("once");
-            cmd.arg("build")
-               .arg("--input")
-               .arg(source);
-            
+            let mut cmd = Self::compile_command(source, &target.output_path)?;
             if self.config.verbose {
                 println!("Building: {:?}", cmd);
             }

@@ -9,7 +9,7 @@ A systems programming language with inferred regions, linear types and tracked e
 
 Once aims to make memory and resource safety a property of the language, with no garbage collector and no lifetimes in user code. The compiler is written in Rust and generates native code with [Cranelift](https://cranelift.dev/).
 
-**Once is in early development.** The compiler turns small programs into object files, and most of the language isn't usable yet. [Status](docs/status.md) lists what works today.
+**Once is in early development.** Small programs compile and run, and most of the language isn't usable yet. [Status](docs/status.md) lists what works today.
 
 ## Design
 
@@ -23,7 +23,7 @@ These are the goals of the [language specification](docs/spec/README.md), which 
 
 ## Quick start
 
-You need [Rust](https://www.rust-lang.org/tools/install) (stable) and a C compiler.
+You need [Rust](https://www.rust-lang.org/tools/install) (stable) and a linker. Linux and macOS use the one that comes with a C compiler: the `gcc` or `clang` package, or the Xcode command line tools. Windows uses the one in the Visual Studio Build Tools.
 
 ```sh
 git clone https://github.com/kdsmith18542/once.git
@@ -31,24 +31,18 @@ cd once
 cargo build --release
 ```
 
-Compile the example to an object file:
+Run the example:
 
 ```sh
-./target/release/once build --input examples/hello_world.onc --output hello.o
+./target/release/once run --input examples/hello_world.onc
 ```
 
-Once has no link step or standard library for compiled programs yet, so `print` has to come from C. On Linux x86-64:
+This prints `Hello, Once!`. To keep the program, build it:
 
 ```sh
-cat > print.c <<'EOF'
-#include <stdio.h>
-void print(const char *s) { puts(s); }
-EOF
-cc -no-pie hello.o print.c -o hello
-./hello
+./target/release/once build --input examples/hello_world.onc
+./hello_world
 ```
-
-This prints `Hello, Once!`.
 
 ## Documentation
 

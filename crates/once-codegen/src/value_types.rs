@@ -136,7 +136,7 @@ fn expect_same_kind(function: &str, left: &HirType, right: &HirType) -> Result<(
 /// The type of a call's result, with type parameters replaced by what the arguments give them.
 fn call_type(callee: &str, args: &[HirType], signatures: &Signatures) -> Result<HirType, String> {
     let Some((params, return_type)) = signatures.get(callee) else {
-        return Ok(HirType::Hole);
+        return Ok(if callee == "show" { HirType::Str } else { HirType::Hole });
     };
     let mut type_args = HashMap::new();
     for ((name, param), arg) in params.iter().zip(args) {

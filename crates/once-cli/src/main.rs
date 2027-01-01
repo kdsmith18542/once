@@ -10,12 +10,11 @@ use once_ty::effects::{EffectChecker, EffectRow};
 use once_linear::{LinearityChecker, Linearity};
 use once_rinf::RegionChecker;
 
+mod link;
 mod lint;
 mod mir_eval;
 use once_mir::MirGenerator;
-use once_codegen::CodeGenerator;
-use once_runtime::Runtime;
-use once_std;
+use once_codegen::{CodeGenerator, RealCraneliftCodegen};
 use once_build::BuildTool;
 use once_lsp;
 use std::fs;
@@ -41,13 +40,13 @@ enum ExplainTopic {
 
 #[derive(Subcommand)]
 enum Commands {
-    /// Compile Once source code
+    /// Compile a program to an executable or an object file
     Build {
         /// Input file
         #[arg(short, long)]
         input: PathBuf,
         
-        /// Output file
+        /// Output file; a name that ends in .o or .obj makes an object file [default: the input's name]
         #[arg(short, long)]
         output: Option<PathBuf>,
     },
@@ -99,7 +98,7 @@ enum Commands {
         #[arg(short, long)]
         input: PathBuf,
     },
-    /// Run program
+    /// Compile and run a program
     Run {
         /// Input file
         #[arg(short, long)]
@@ -203,7 +202,7 @@ fn main() -> anyhow::Result<()> {
 
     match cli.command {
         Commands::Build { input, output } => {
-            compile_file(&input, output.as_deref())?;
+            build_file(&input, output)?;
         }
         Commands::Parse { input } => {
             parse_file(&input)?;
@@ -230,7 +229,8 @@ fn main() -> anyhow::Result<()> {
             generate_code(&input)?;
         }
         Commands::Run { input } => {
-            run_program(&input)?;
+            let object = compile(&input, true, &|_| {})?;
+            std::process::exit(link::run(&object)?);
         }
         Commands::Test { dir, filter, deterministic } => {
             run_tests(dir.as_deref(), filter.as_deref(), deterministic)?;
@@ -313,86 +313,80 @@ fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn compile_file(input: &PathBuf, output: Option<&Path>) -> anyhow::Result<()> {
+/// Compile a file to an executable or an object file, whichever the output's name asks for.
+fn build_file(input: &Path, output: Option<PathBuf>) -> anyhow::Result<()> {
     println!("Compiling {}", input.display());
-    
-    let source = fs::read_to_string(input)?;
-    let tokens: Vec<_> = Lexer::new(&source).collect();
-    
-    println!("Lexed {} tokens", tokens.len());
-    
-    let ast = OnceParser::parse(tokens).map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
-    println!("Parsed AST with {} items", ast.items.len());
-    
-    let builder = HirBuilder::new();
-    let hir = builder.build(ast).map_err(|e| anyhow::anyhow!("HIR error: {:?}", e))?;
-    println!("Generated HIR with {} items", hir.items.len());
-    
-    // Type checking
-    let mut type_checker = TypeChecker::new();
-    if let Err(errors) = type_checker.check(&hir) {
-        for err in &errors {
-            eprintln!("{}", err.diagnostic_with_source(&source));
-        }
-        return Err(anyhow::anyhow!("Type checking failed"));
+
+    let mut output = match output {
+        Some(output) => output,
+        None => PathBuf::from(input.file_stem().context("The input has no file name")?),
+    };
+    let is_object = output.extension().is_some_and(|extension| extension == "o" || extension == "obj");
+    if cfg!(windows) && output.extension().is_none() {
+        output.set_extension("exe");
     }
-    println!("Type checking passed");
-    
-    // Effects checking
-    let mut effect_checker = EffectChecker::new();
-    effect_checker.check(&hir).map_err(|e| anyhow::anyhow!("Effects error: {:?}", e))?;
-    println!("Effects checking passed");
-    
-    // Linearity checking
-    let mut linearity_checker = LinearityChecker::new();
-    linearity_checker.check(&hir).map_err(|e| anyhow::anyhow!("Linearity error: {:?}", e))?;
-    println!("Linearity checking passed");
-    
+    if let (Ok(input), Ok(output)) = (input.canonicalize(), output.canonicalize()) {
+        anyhow::ensure!(input != output, "The output would replace the input; choose another with --output");
+    }
+
+    let object = compile(input, !is_object, &|stage| println!("{stage}"))?;
+
     // Run doctests from doc comments
     let _ = run_doctests(input);
 
-    // Region inference
-    let mut region_checker = RegionChecker::new();
-    let region_dag = region_checker.check(&hir).map_err(|e| anyhow::anyhow!("Region error: {:?}", e))?;
-    println!("Region inference passed");
-    
-    // MIR generation
-    let mut mir_generator = MirGenerator::new();
-    let mir = mir_generator.generate(&hir, region_dag.clone()).map_err(|e| anyhow::anyhow!("MIR error: {:?}", e))?;
-    println!("MIR generation passed");
-    
-    // MIR verification
-    let verifier = once_mir::MirVerifier::new();
-    if let Err(errors) = verifier.verify_program(&mir) {
+    if is_object {
+        fs::write(&output, object).with_context(|| format!("Could not write {}", output.display()))?;
+    } else {
+        link::build_executable(&object, &output)?;
+    }
+    println!("Compilation complete. Output: {}", output.display());
+    Ok(())
+}
+
+/// Run every compiler stage and return the object file. `report` is called after each stage.
+fn compile(input: &Path, executable: bool, report: &dyn Fn(&str)) -> anyhow::Result<Vec<u8>> {
+    let source = fs::read_to_string(input).with_context(|| format!("Could not read {}", input.display()))?;
+    let tokens: Vec<_> = Lexer::new(&source).collect();
+    report(&format!("Lexed {} tokens", tokens.len()));
+
+    let ast = OnceParser::parse(tokens).map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
+    report(&format!("Parsed AST with {} items", ast.items.len()));
+
+    let hir = HirBuilder::new().build(ast).map_err(|e| anyhow::anyhow!("HIR error: {:?}", e))?;
+    report(&format!("Generated HIR with {} items", hir.items.len()));
+
+    if let Err(errors) = TypeChecker::new().check(&hir) {
         for err in &errors {
-            eprintln!("MIR verification warning: {}", err);
+            eprintln!("{}", err.diagnostic_with_source(&source));
+        }
+        anyhow::bail!("Type checking failed");
+    }
+    report("Type checking passed");
+
+    EffectChecker::new().check(&hir).map_err(|e| anyhow::anyhow!("Effects error: {:?}", e))?;
+    report("Effects checking passed");
+
+    LinearityChecker::new().check(&hir).map_err(|e| anyhow::anyhow!("Linearity error: {:?}", e))?;
+    report("Linearity checking passed");
+
+    let region_dag = RegionChecker::new().check(&hir).map_err(|e| anyhow::anyhow!("Region error: {:?}", e))?;
+    report("Region inference passed");
+
+    let mir = MirGenerator::new().generate(&hir, region_dag).map_err(|e| anyhow::anyhow!("MIR error: {:?}", e))?;
+    report("MIR generation passed");
+
+    if let Err(errors) = once_mir::MirVerifier::new().verify_program(&mir) {
+        for err in &errors {
+            report(&format!("MIR verification warning: {}", err));
         }
     }
-    
-    // Code generation
-    // Try to use real Cranelift code generator
-    let mut code_generator = match CodeGenerator::new_with_cranelift(region_dag.clone()) {
-        Ok(generator) => {
-            println!("Using real Cranelift backend");
-            generator
-        }
-        Err(e) => {
-            println!("Note: Cranelift backend unavailable ({}), using fallback codegen", e);
-            CodeGenerator::new(region_dag)
-        }
-    };
-    
-    let compiled_program = code_generator.generate(&mir).map_err(|e| anyhow::anyhow!("Codegen error: {:?}", e))?;
-    println!("Code generation passed");
-    
-    // Generate object file
-    let default_output = PathBuf::from("main.o");
-    let output_path = output.unwrap_or(&default_output);
-    code_generator.generate_object_file(&compiled_program, &output_path.to_string_lossy()).map_err(|e| anyhow::anyhow!("Object file error: {:?}", e))?;
-    println!("Object file generated: {}", output_path.display());
-    println!("Compilation complete. Output: {}", output_path.display());
-    
-    Ok(())
+
+    let code_generator = if executable { RealCraneliftCodegen::for_executable() } else { RealCraneliftCodegen::new() };
+    let object = code_generator
+        .and_then(|mut code_generator| code_generator.generate(&mir))
+        .map_err(|e| anyhow::anyhow!("Codegen error: {}", e))?;
+    report("Code generation passed");
+    Ok(object)
 }
 
 fn parse_file(input: &PathBuf) -> anyhow::Result<()> {
@@ -715,7 +709,7 @@ fn analyze_file(file: &str, output: Option<&str>) -> Result<(), anyhow::Error> {
             match type_checker.check(hir) {
                 Ok(()) => {
                     let bindings: serde_json::Map<String, serde_json::Value> = type_checker.env.bindings.iter()
-                        .filter(|(k, _)| !matches!(k.as_str(), "Unit" | "Int" | "Bool" | "Float" | "Str" | "print" | "spawn"))
+                        .filter(|(k, _)| !matches!(k.as_str(), "Unit" | "Int" | "Bool" | "Float" | "Str" | "print" | "show" | "spawn"))
                         .map(|(k, v)| (k.clone(), serde_json::Value::String(format!("{}", v.ty))))
                         .collect();
                     analysis.insert("types".to_string(), serde_json::Value::Object(bindings));
@@ -959,127 +953,6 @@ fn generate_code(input: &PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn run_program(input: &PathBuf) -> anyhow::Result<()> {
-    println!("Running program: {:?}", input);
-    let source = fs::read_to_string(input)?;
-
-    let lexer = Lexer::new(&source);
-    let tokens: Vec<_> = lexer.collect();
-    println!("Lexed {} tokens", tokens.len());
-
-    let ast = OnceParser::parse(tokens).map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
-    println!("Parsed AST with {} items", ast.items.len());
-
-    let mut builder = HirBuilder::new();
-    let hir = builder.build(ast).map_err(|e| anyhow::anyhow!("HIR error: {:?}", e))?;
-    println!("Generated HIR with {} items", hir.items.len());
-
-    // Run all compiler passes
-    let mut type_checker = TypeChecker::new();
-    type_checker.check(&hir).map_err(|errors| {
-        for err in &errors {
-            eprintln!("{}", err.diagnostic_with_source(&source));
-        }
-        anyhow::anyhow!("Type checking failed")
-    })?;
-    println!("Type checking passed");
-
-    let mut effect_checker = EffectChecker::new();
-    effect_checker.check(&hir).map_err(|e| anyhow::anyhow!("Effects error: {:?}", e))?;
-    println!("Effects checking passed");
-
-    let mut linearity_checker = LinearityChecker::new();
-    linearity_checker.check(&hir).map_err(|e| anyhow::anyhow!("Linearity error: {:?}", e))?;
-    println!("Linearity checking passed");
-
-    let mut region_checker = RegionChecker::new();
-    let region_dag = region_checker.check(&hir).map_err(|e| anyhow::anyhow!("Region error: {:?}", e))?;
-    println!("Region inference passed");
-
-    let mut mir_generator = MirGenerator::new();
-    let mir = mir_generator.generate(&hir, region_dag.clone()).map_err(|e| anyhow::anyhow!("MIR error: {:?}", e))?;
-    println!("MIR generation passed");
-
-    // MIR verification
-    let verifier = once_mir::MirVerifier::new();
-    if let Err(errors) = verifier.verify_program(&mir) {
-        for err in &errors {
-            eprintln!("MIR verification warning: {}", err);
-        }
-    }
-
-    // Try to use real Cranelift code generator
-    let mut code_generator = match CodeGenerator::new_with_cranelift(region_dag.clone()) {
-        Ok(generator) => {
-            println!("Using real Cranelift backend");
-            generator
-        }
-        Err(e) => {
-            println!("Note: Cranelift backend unavailable ({}), using fallback codegen", e);
-            CodeGenerator::new(region_dag)
-        }
-    };
-    
-    let compiled_program = code_generator.generate(&mir).map_err(|e| anyhow::anyhow!("Codegen error: {:?}", e))?;
-    println!("Code generation passed");
-
-    // Initialize standard library
-    once_std::init().map_err(|e| anyhow::anyhow!("Std init error: {:?}", e))?;
-    println!("Standard library initialized");
-
-    // Start runtime
-    let mut runtime = Runtime::new();
-    println!("Starting runtime...");
-    println!("{}", runtime);
-
-    // Execute the compiled program — interpret MIR through the runtime
-    println!("Executing compiled program...");
-    
-    // Walk MIR functions and execute each one's body
-    for function in &mir.functions {
-        println!("Running function: {}", function.name);
-        for stmt in &function.body.statements {
-            match &stmt.op {
-                once_mir::MirOp::LoadLiteral { value, .. } => {
-                    if let once_mir::MirValue::String(s) = value {
-                        println!("{}", s);
-                    }
-                }
-                once_mir::MirOp::Call { function: fname, .. } => {
-                    println!("  -> called {}", fname);
-                }
-                once_mir::MirOp::Return { .. } => {
-                    break;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // Start runtime and task infrastructure
-    let mut runtime = Runtime::new();
-    let task_handle = runtime.spawn_task("main".to_string(), vec![]);
-    println!("Spawned task: {:?}", task_handle);
-
-    let channel = runtime.create_channel(10, once_runtime::BackpressurePolicy::Blocking);
-    println!("Created channel: {:?}", channel);
-
-    let allocation_id = runtime.allocate(1024, "main_region".to_string());
-    println!("Allocated memory: {}", allocation_id);
-
-    // Clean up
-    runtime.free(allocation_id).map_err(|e| anyhow::anyhow!("Memory error: {:?}", e))?;
-    println!("Freed memory: {}", allocation_id);
-
-    println!("Program execution completed ✓");
-    
-    // Cleanup standard library
-    once_std::cleanup().map_err(|e| anyhow::anyhow!("Std cleanup error: {:?}", e))?;
-    println!("Standard library cleaned up");
-    
-    Ok(())
-}
-
 fn build_project(project_dir: Option<&Path>) -> anyhow::Result<()> {
     let project_path = project_dir.unwrap_or(Path::new("."));
     println!("Building project in: {:?}", project_path);
@@ -1151,14 +1024,8 @@ fn create_project(name: &str) -> anyhow::Result<()> {
 fn main() -> Unit {{
     let message = \"Hello, Once!\"
     print(message)
-    return
 }}
-
-fn print(msg: Str) -> Unit {{
-    // Uses the standard library I/O built-in
-    println(msg)
-    return
-}}",
+",
         name
     );
     
@@ -1182,9 +1049,9 @@ io = true
     println!("  main.onc - Main source file");
     println!("  once.toml - Project configuration");
     println!();
-    println!("To build:");
-println!("  cd {}", name);
-    println!("  once build --input main.onc");
+    println!("To run it:");
+    println!("  cd {}", name);
+    println!("  once run --input main.onc");
     Ok(())
 }
 
@@ -1221,7 +1088,7 @@ fn collect_doctests(source: &str) -> Vec<(usize, String)> {
 }
 
 /// Run doctests extracted from source files
-fn run_doctests(input: &PathBuf) -> anyhow::Result<()> {
+fn run_doctests(input: &Path) -> anyhow::Result<()> {
     let source = fs::read_to_string(input)?;
     let doctests = collect_doctests(&source);
 

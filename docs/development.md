@@ -11,14 +11,14 @@
 
 ## Building and testing
 
-You need the stable Rust toolchain.
+You need the stable Rust toolchain and a [linker](command-line.md#compiling).
 
 ```sh
 cargo build --workspace --locked
 cargo test --workspace --locked
 ```
 
-`tests/run_program_tests.rs` compiles, links and runs programs. It needs a C compiler and runs on Linux only.
+`crates/once-cli/tests/run.rs` builds and runs programs with the `once` command on each system. `tests/run_program_tests.rs` links object files with C code to check single functions. It runs on Linux only.
 
 Test one crate with `cargo test -p once-parse`.
 
@@ -34,7 +34,7 @@ The code isn't formatted with `cargo fmt` yet and has `cargo clippy` findings, s
 
 | Workflow | When | What it does |
 | --- | --- | --- |
-| `ci.yml` | pull requests and `main` | builds, tests and compiles the example on Linux, macOS and Windows; runs the benchmarks |
+| `ci.yml` | pull requests and `main` | builds, tests and runs the example on Linux, macOS and Windows; runs the benchmarks |
 | `codeql.yml` | pull requests, `main` and weekly | scans the Rust code and the workflows |
 | `dependency-review.yml` | pull requests | rejects new dependencies with known high-severity vulnerabilities |
 | `audit.yml` | dependency changes and weekly | checks `Cargo.lock` against the RustSec database |
