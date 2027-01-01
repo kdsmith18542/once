@@ -58,6 +58,8 @@ pub enum MirOp {
         right: MirLocation,
         dest: MirLocation,
     },
+    /// Arithmetic negation
+    Neg { value: MirLocation, dest: MirLocation },
     /// Channel send operation
     ChannelSend { 
         channel: MirLocation, 
@@ -124,7 +126,7 @@ pub enum MirOp {
 /// MIR binary operation types
 #[derive(Debug, Clone, PartialEq)]
 pub enum MirBinOp {
-    Add, Sub, Mul, Div,
+    Add, Sub, Mul, Div, Rem,
     Eq, Ne, Lt, Le, Gt, Ge,
     And, Or,
     /// Assignment (=) - maps to a move operation in MIR
@@ -139,6 +141,7 @@ impl MirBinOp {
             Sub => MirBinOp::Sub,
             Mul => MirBinOp::Mul,
             Div => MirBinOp::Div,
+            Rem => MirBinOp::Rem,
             Eq => MirBinOp::Eq,
             Ne => MirBinOp::Ne,
             Lt => MirBinOp::Lt,
@@ -225,6 +228,14 @@ pub struct MirProgram {
     pub global_region: Region,
 }
 
+/// The loop that `break` and `continue` apply to
+struct LoopTargets {
+    continue_label: usize,
+    break_label: usize,
+    /// How many `using` values were open when the loop began
+    open_using_values: usize,
+}
+
 /// MIR generator
 pub struct MirGenerator {
     next_local: usize,
@@ -237,6 +248,10 @@ pub struct MirGenerator {
     /// Variables in scope, innermost scope last. `None` marks a name that is
     /// bound but has no storage, such as a field of an enum variant pattern.
     scopes: Vec<HashMap<String, Option<MirLocation>>>,
+    /// Enclosing loops, innermost last
+    loops: Vec<LoopTargets>,
+    /// Values of the enclosing `using` statements, innermost last
+    using_values: Vec<MirLocation>,
 }
 
 impl MirGenerator {
@@ -249,6 +264,8 @@ impl MirGenerator {
             errors: Vec::new(),
             variant_discriminants: HashMap::new(),
             scopes: Vec::new(),
+            loops: Vec::new(),
+            using_values: Vec::new(),
         }
     }
 
@@ -287,6 +304,25 @@ impl MirGenerator {
             region: None,
         });
         *temp_count += 1;
+    }
+
+    /// Generate a loop body in which `break` and `continue` jump to the given labels.
+    fn generate_loop_body(
+        &mut self,
+        body: &HirBlock,
+        continue_label: usize,
+        break_label: usize,
+        statements: &mut Vec<MirStmt>,
+        temp_count: &mut usize,
+    ) -> Result<(), Vec<MirError>> {
+        self.loops.push(LoopTargets {
+            continue_label,
+            break_label,
+            open_using_values: self.using_values.len(),
+        });
+        self.generate_block(body, statements, temp_count)?;
+        self.loops.pop();
+        Ok(())
     }
 
     fn fresh_label(&mut self) -> usize {
@@ -359,6 +395,8 @@ impl MirGenerator {
         let mut temp_count = 0;
         self.next_local = 0;
         self.scopes.clear();
+        self.loops.clear();
+        self.using_values.clear();
         self.push_scope();
 
         // Generate parameter locations
@@ -517,7 +555,27 @@ impl MirGenerator {
                 statements.extend(expr_ops);
             }
             HirStmt::Continue(_) | HirStmt::Break(_) => {
-                // Control flow — no MIR statements generated here
+                let is_break = matches!(stmt, HirStmt::Break(_));
+                let Some(targets) = self.loops.last() else {
+                    let keyword = if is_break { "break" } else { "continue" };
+                    return Err(vec![MirError::GenerationFailed(format!(
+                        "`{}` outside of a loop", keyword
+                    ))]);
+                };
+                // Leaving a `using` statement drops its value
+                for value in self.using_values[targets.open_using_values..].iter().rev() {
+                    statements.push(MirStmt {
+                        op: MirOp::Drop { location: value.clone() },
+                        span: Span::new(0, 0, 0, 0),
+                        region: None,
+                    });
+                }
+                let target = if is_break { targets.break_label } else { targets.continue_label };
+                statements.push(MirStmt {
+                    op: MirOp::Jump { target },
+                    span: Span::new(0, 0, 0, 0),
+                    region: None,
+                });
             }
             HirStmt::Using(using_stmt) => {
                 // Generate init expression
@@ -541,10 +599,12 @@ impl MirGenerator {
                 // Generate body statements
                 self.push_scope();
                 self.bind(&using_stmt.name, Some(local.clone()));
+                self.using_values.push(local.clone());
                 for stmt in &using_stmt.body.statements {
                     let body_ops = self.generate_stmt(stmt, temp_count)?;
                     statements.extend(body_ops);
                 }
+                self.using_values.pop();
                 self.pop_scope();
                 
                 // Generate consume/drop at end of using block
@@ -687,6 +747,41 @@ impl MirGenerator {
                     span: Span::new(0, 0, 0, 0),
                     region: None,
                 });
+            }
+            HirExpr::Binary { left, op: HirBinaryOp::Assign, right, .. } => {
+                let HirExpr::Ident(name, _) = left.as_ref() else {
+                    return Err(vec![MirError::GenerationFailed(
+                        "only variables can be assigned to".to_string()
+                    )]);
+                };
+                let Some(Some(local)) = self.lookup(name).cloned() else {
+                    return Err(vec![MirError::GenerationFailed(format!(
+                        "`{}` is not a local variable", name
+                    ))]);
+                };
+                statements.extend(self.generate_expr(right, temp_count)?);
+                statements.push(MirStmt {
+                    op: MirOp::Move { from: MirLocation::Temp(*temp_count - 1), to: local },
+                    span: Span::new(0, 0, 0, 0),
+                    region: None,
+                });
+                // An assignment has the value Unit
+                statements.push(MirStmt {
+                    op: MirOp::LoadLiteral { value: MirValue::Unit, dest: MirLocation::Temp(*temp_count) },
+                    span: Span::new(0, 0, 0, 0),
+                    region: None,
+                });
+                *temp_count += 1;
+            }
+            HirExpr::Unary { op: HirUnaryOp::Neg, operand, .. } => {
+                statements.extend(self.generate_expr(operand, temp_count)?);
+                let value = MirLocation::Temp(*temp_count - 1);
+                statements.push(MirStmt {
+                    op: MirOp::Neg { value, dest: MirLocation::Temp(*temp_count) },
+                    span: Span::new(0, 0, 0, 0),
+                    region: None,
+                });
+                *temp_count += 1;
             }
             HirExpr::Binary { left, op, right, .. } => {
                 // Generate operations for left and right operands
@@ -997,6 +1092,7 @@ impl MirGenerator {
 
                 let loop_start = self.fresh_label();
                 let loop_body = self.fresh_label();
+                let loop_next = self.fresh_label();
                 let loop_end = self.fresh_label();
                 let result_temp = MirLocation::Temp(*temp_count);
                 *temp_count += 1;
@@ -1086,9 +1182,15 @@ impl MirGenerator {
                 // Execute body
                 self.push_scope();
                 self.bind(item, Some(item_temp));
-                let _body_ops = self.generate_block(body, &mut statements, temp_count)?;
+                self.generate_loop_body(body, loop_next, loop_end, &mut statements, temp_count)?;
                 self.pop_scope();
 
+                // loop_next:
+                statements.push(MirStmt {
+                    op: MirOp::Label { id: loop_next },
+                    span: Span::new(0, 0, 0, 0),
+                    region: None,
+                });
                 // idx = idx + 1
                 let new_idx = MirLocation::Temp(*temp_count);
                 *temp_count += 1;
@@ -1166,7 +1268,7 @@ impl MirGenerator {
                     span: Span::new(0, 0, 0, 0),
                     region: None,
                 });
-                let _body_ops = self.generate_block(body, &mut statements, temp_count)?;
+                self.generate_loop_body(body, loop_start, loop_end, &mut statements, temp_count)?;
                 // Jump back to condition check
                 statements.push(MirStmt {
                     op: MirOp::Jump { target: loop_start },

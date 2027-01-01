@@ -219,6 +219,10 @@ impl MirVerifier {
                 self.collect_read(right, read);
                 self.collect_write(dest, written);
             }
+            MirOp::Neg { value, dest } => {
+                self.collect_read(value, read);
+                self.collect_write(dest, written);
+            }
             MirOp::ChannelSend { channel, value } => {
                 self.collect_read(channel, read);
                 self.collect_read(value, read);

@@ -249,6 +249,7 @@ impl RegionSolver {
                     });
                 }
             }
+            HirExpr::Unary { operand, .. } => self.generate_expr_constraints(operand, region)?,
             HirExpr::Binary { left, op: _, right, .. } => {
                 self.generate_expr_constraints(left, region.clone())?;
                 self.generate_expr_constraints(right, region.clone())?;

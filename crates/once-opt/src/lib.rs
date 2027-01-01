@@ -6,7 +6,7 @@
 //! - Inline small functions
 //! - Loop unrolling for known iterations
 
-use once_hir::{HirProgram, HirItem, HirExpr, HirStmt, HirFnDecl, HirBinaryOp, HirLiteral, HirBlock};
+use once_hir::{HirProgram, HirItem, HirExpr, HirStmt, HirFnDecl, HirBinaryOp, HirUnaryOp, HirLiteral, HirBlock};
 use once_mir::{MirProgram, MirOp};
 use thiserror::Error;
 
@@ -94,7 +94,9 @@ impl Optimizer {
                         HirBinaryOp::Add => HirLiteral::Int(l + r),
                         HirBinaryOp::Sub => HirLiteral::Int(l - r),
                         HirBinaryOp::Mul => HirLiteral::Int(l * r),
-                        HirBinaryOp::Div if *r != 0 => HirLiteral::Int(l / r),
+                        // Operations that trap are left for run time
+                        HirBinaryOp::Div if l.checked_div(*r).is_some() => HirLiteral::Int(l / r),
+                        HirBinaryOp::Rem if *r != 0 => HirLiteral::Int(l.wrapping_rem(*r)),
                         HirBinaryOp::Eq => HirLiteral::Bool(l == r),
                         HirBinaryOp::Ne => HirLiteral::Bool(l != r),
                         HirBinaryOp::Lt => HirLiteral::Bool(l < r),
@@ -134,6 +136,16 @@ impl Optimizer {
                 } else {
                     changed
                 }
+            }
+            HirExpr::Unary { op: HirUnaryOp::Neg, operand, .. } => {
+                let changed = self.constant_fold_expr(operand);
+                let result = match operand.as_ref() {
+                    HirExpr::Literal(HirLiteral::Int(n), _) => HirLiteral::Int(n.wrapping_neg()),
+                    HirExpr::Literal(HirLiteral::Float(n), _) => HirLiteral::Float(-n),
+                    _ => return changed,
+                };
+                *expr = HirExpr::Literal(result, None);
+                true
             }
             HirExpr::Block(block, _) => self.constant_fold_block(block),
             HirExpr::If { condition, then_branch, else_branch, .. } => {
@@ -188,7 +200,9 @@ impl Optimizer {
                                     MirBinOp::Add => MirValue::Int(a + b),
                                     MirBinOp::Sub => MirValue::Int(a - b),
                                     MirBinOp::Mul => MirValue::Int(a * b),
-                                    MirBinOp::Div if *b != 0 => MirValue::Int(a / b),
+                                    // Operations that trap are left for run time
+                                    MirBinOp::Div if a.checked_div(*b).is_some() => MirValue::Int(a / b),
+                                    MirBinOp::Rem if *b != 0 => MirValue::Int(a.wrapping_rem(*b)),
                                     MirBinOp::Eq => MirValue::Bool(a == b),
                                     MirBinOp::Ne => MirValue::Bool(a != b),
                                     MirBinOp::Lt => MirValue::Bool(a < b),
@@ -279,6 +293,7 @@ impl Optimizer {
                 MirOp::Return { value: Some(v) } => { used_locations.insert(v.clone()); }
                 MirOp::Call { args, .. } => { for a in args { used_locations.insert(a.clone()); } }
                 MirOp::BinOp { left, right, .. } => { used_locations.insert(left.clone()); used_locations.insert(right.clone()); }
+                MirOp::Neg { value, .. } => { used_locations.insert(value.clone()); }
                 MirOp::Branch { condition, .. } => { used_locations.insert(condition.clone()); }
                 MirOp::Move { from, .. } => { used_locations.insert(from.clone()); }
                 MirOp::ChannelSend { value, .. } => { used_locations.insert(value.clone()); }
@@ -295,6 +310,7 @@ impl Optimizer {
             let produces = match &stmt.op {
                 MirOp::LoadLiteral { dest, .. } => Some(dest.clone()),
                 MirOp::BinOp { dest, .. } => Some(dest.clone()),
+                MirOp::Neg { dest, .. } => Some(dest.clone()),
                 MirOp::Call { result, .. } => Some(result.clone()),
                 MirOp::Move { to, .. } => Some(to.clone()),
                 MirOp::ChannelRecv { result, .. } => Some(result.clone()),

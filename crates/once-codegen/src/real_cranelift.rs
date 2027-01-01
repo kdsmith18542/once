@@ -2,12 +2,14 @@
 //! This module replaces the previous stub implementation with actual code generation.
 //! It compiles MIR functions to native object files using Cranelift.
 
-use once_mir::{MirProgram, MirFunction, MirStmt, MirOp, MirLocation, MirValue};
+use once_mir::{MirProgram, MirFunction, MirStmt, MirOp, MirBinOp, MirLocation, MirValue};
 use once_hir::HirType;
+use crate::value_types::{infer_value_types, Signatures, ValueTypes};
 use once_rinf::Region;
 use thiserror::Error;
 use std::collections::HashMap;
 use cranelift_codegen::ir::{self, types, AbiParam, Signature, Value};
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::isa::CallConv;
 use cranelift_codegen::settings;
 use cranelift_codegen::Context;
@@ -255,11 +257,15 @@ impl RealCraneliftCodegen {
             }
         }
 
+        let signatures: Signatures = mir.functions.iter()
+            .map(|f| (f.name.as_str(), (f.params.as_slice(), &f.return_type)))
+            .collect();
+
         // Define each function body
         for mir_fn in &mir.functions {
             let func_id = self.func_map.get(&mir_fn.name)
                 .ok_or_else(|| RealCodegenError::ModuleError(format!("Function {} not declared", mir_fn.name)))?;
-            self.define_function(mir_fn, *func_id)?;
+            self.define_function(mir_fn, *func_id, &signatures)?;
         }
 
         // Take module to finish
@@ -275,7 +281,10 @@ impl RealCraneliftCodegen {
     }
 
      /// Define a single function in the module.
-    fn define_function(&mut self, mir_fn: &MirFunction, func_id: FuncId) -> Result<(), RealCodegenError> {
+    fn define_function(&mut self, mir_fn: &MirFunction, func_id: FuncId, signatures: &Signatures) -> Result<(), RealCodegenError> {
+        let value_types = infer_value_types(mir_fn, signatures)
+            .map_err(RealCodegenError::FunctionCompilationFailed)?;
+
         // Compute signature
         let sig = self.make_signature(&mir_fn.params, &mir_fn.return_type);
 
@@ -301,7 +310,7 @@ impl RealCraneliftCodegen {
         let mut region_allocations: HashMap<Region, Vec<Variable>> = HashMap::new();
 
         let param_values: Vec<Value> = builder.block_params(entry_block).to_vec();
-        for (i, (_, _)) in mir_fn.params.iter().enumerate() {
+        for (i, (_, param_type)) in mir_fn.params.iter().enumerate() {
             let value = param_values[i];
             let loc = MirLocation::Param(i);
             let var = *var_map.entry(loc).or_insert_with(|| {
@@ -310,7 +319,7 @@ impl RealCraneliftCodegen {
                 v
             });
             if !declared_vars.contains(&var) {
-                builder.declare_var(var, types::I64);
+                builder.declare_var(var, self.convert_type(param_type));
                 declared_vars.push(var);
             }
             builder.def_var(var, value);
@@ -375,7 +384,7 @@ impl RealCraneliftCodegen {
                     current_terminated = true;
                 }
                 _ => {
-                    self.translate_non_terminator(&mut builder, stmt, &mut var_map, &mut declared_vars, &mut next_var_idx, &mut region_allocations)
+                    self.translate_non_terminator(&mut builder, stmt, &mut var_map, &mut declared_vars, &mut next_var_idx, &mut region_allocations, &value_types)
                         .map_err(|e| RealCodegenError::FunctionCompilationFailed(e.to_string()))?;
                 }
             }
@@ -440,6 +449,52 @@ impl RealCraneliftCodegen {
         }
     }
 
+    /// Integer and boolean operations. Division truncates toward zero, and the
+    /// remainder has the sign of the dividend. Both trap on division by zero, and
+    /// division traps when the quotient does not fit.
+    fn int_binop(builder: &mut FunctionBuilder, op: &MirBinOp, lhs: Value, rhs: Value) -> Value {
+        let condition = match op {
+            MirBinOp::Add => return builder.ins().iadd(lhs, rhs),
+            MirBinOp::Sub => return builder.ins().isub(lhs, rhs),
+            MirBinOp::Mul => return builder.ins().imul(lhs, rhs),
+            MirBinOp::Div => return builder.ins().sdiv(lhs, rhs),
+            MirBinOp::Rem => return builder.ins().srem(lhs, rhs),
+            MirBinOp::And => return builder.ins().band(lhs, rhs),
+            MirBinOp::Or => return builder.ins().bor(lhs, rhs),
+            MirBinOp::Move => return lhs,
+            MirBinOp::Eq => IntCC::Equal,
+            MirBinOp::Ne => IntCC::NotEqual,
+            MirBinOp::Lt => IntCC::SignedLessThan,
+            MirBinOp::Le => IntCC::SignedLessThanOrEqual,
+            MirBinOp::Gt => IntCC::SignedGreaterThan,
+            MirBinOp::Ge => IntCC::SignedGreaterThanOrEqual,
+        };
+        let cmp = builder.ins().icmp(condition, lhs, rhs);
+        builder.ins().uextend(types::I64, cmp)
+    }
+
+    /// Floating-point operations, which follow IEEE 754.
+    fn float_binop(builder: &mut FunctionBuilder, op: &MirBinOp, lhs: Value, rhs: Value) -> Result<Value, RealCodegenError> {
+        let condition = match op {
+            MirBinOp::Add => return Ok(builder.ins().fadd(lhs, rhs)),
+            MirBinOp::Sub => return Ok(builder.ins().fsub(lhs, rhs)),
+            MirBinOp::Mul => return Ok(builder.ins().fmul(lhs, rhs)),
+            MirBinOp::Div => return Ok(builder.ins().fdiv(lhs, rhs)),
+            MirBinOp::Move => return Ok(lhs),
+            MirBinOp::Eq => FloatCC::Equal,
+            MirBinOp::Ne => FloatCC::NotEqual,
+            MirBinOp::Lt => FloatCC::LessThan,
+            MirBinOp::Le => FloatCC::LessThanOrEqual,
+            MirBinOp::Gt => FloatCC::GreaterThan,
+            MirBinOp::Ge => FloatCC::GreaterThanOrEqual,
+            MirBinOp::Rem | MirBinOp::And | MirBinOp::Or => {
+                return Err(RealCodegenError::UnsupportedOp(format!("{:?} on Float values", op)));
+            }
+        };
+        let cmp = builder.ins().fcmp(condition, lhs, rhs);
+        Ok(builder.ins().uextend(types::I64, cmp))
+    }
+
     /// Translate a non-terminator MIR statement to Cranelift IR.
     /// Terminators (Return, Jump, Branch) and block headers (Label) are handled
     /// by define_function to manage Cranelift block switching correctly.
@@ -451,6 +506,7 @@ impl RealCraneliftCodegen {
         declared_vars: &mut Vec<Variable>,
         next_var_idx: &mut u32,
         region_allocations: &mut HashMap<Region, Vec<Variable>>,
+        value_types: &ValueTypes,
     ) -> Result<(), RealCodegenError> {
         let get_or_create_var = |var_map: &mut HashMap<MirLocation, Variable>, next_var_idx: &mut u32, loc: &MirLocation| -> Variable {
             *var_map.entry(loc.clone()).or_insert_with(|| {
@@ -460,9 +516,14 @@ impl RealCraneliftCodegen {
             })
         };
 
-        let declare_var = |builder: &mut FunctionBuilder, declared_vars: &mut Vec<Variable>, var: Variable| {
+        let value_type = |loc: &MirLocation| value_types.get(loc).unwrap_or(&HirType::Hole);
+
+        let declare_var = |builder: &mut FunctionBuilder, declared_vars: &mut Vec<Variable>, var: Variable, loc: &MirLocation| {
             if !declared_vars.contains(&var) {
-                builder.declare_var(var, types::I64);
+                builder.declare_var(var, match value_type(loc) {
+                    HirType::Float => types::F64,
+                    _ => types::I64,
+                });
                 declared_vars.push(var);
             }
         };
@@ -487,7 +548,7 @@ impl RealCraneliftCodegen {
                     MirValue::Unit => builder.ins().iconst(types::I64, 0),
                 };
                 let var = get_or_create_var(var_map, next_var_idx, dest);
-                declare_var(builder, declared_vars, var);
+                declare_var(builder, declared_vars, var, dest);
                 builder.def_var(var, clif_val);
                 Ok(())
             }
@@ -506,7 +567,11 @@ impl RealCraneliftCodegen {
                     let offset = builder.ins().ishl(idx_val, three);
                     let addr = builder.ins().iadd(base_ptr, offset);
                     let flags = ir::MemFlags::trusted();
-                    val = builder.ins().load(types::I64, flags, addr, ARRAY_HEADER_SIZE);
+                    let element_type = match value_type(to) {
+                        HirType::Float => types::F64,
+                        _ => types::I64,
+                    };
+                    val = builder.ins().load(element_type, flags, addr, ARRAY_HEADER_SIZE);
                 } else {
                     let from_var = *var_map.get(from).ok_or_else(|| {
                         RealCodegenError::UnsupportedOp(format!("Move from uninitialized variable: {:?}", from))
@@ -514,7 +579,7 @@ impl RealCraneliftCodegen {
                     val = builder.use_var(from_var);
                 }
                 let to_var = get_or_create_var(var_map, next_var_idx, to);
-                declare_var(builder, declared_vars, to_var);
+                declare_var(builder, declared_vars, to_var, to);
                 builder.def_var(to_var, val);
                 Ok(())
             }
@@ -559,7 +624,7 @@ impl RealCraneliftCodegen {
                 let call_inst = builder.ins().call(func_ref, &[size_val]);
                 let ptr = builder.func.dfg.first_result(call_inst);
                 let var = get_or_create_var(var_map, next_var_idx, dest);
-                declare_var(builder, declared_vars, var);
+                declare_var(builder, declared_vars, var, dest);
                 builder.def_var(var, ptr);
                 // Track allocation in region for FreeRegion
                 region_allocations.entry(region.clone()).or_default().push(var);
@@ -581,7 +646,7 @@ impl RealCraneliftCodegen {
                 let continue_block = builder.create_block();
                 let trap_block = builder.create_block();
 
-                let cmp = builder.ins().icmp(ir::condcodes::IntCC::UnsignedLessThan, index_val, bound_val);
+                let cmp = builder.ins().icmp(IntCC::UnsignedLessThan, index_val, bound_val);
                 builder.ins().brif(cmp, continue_block, &[], trap_block, &[]);
 
                 builder.switch_to_block(trap_block);
@@ -623,7 +688,7 @@ impl RealCraneliftCodegen {
                 let call_inst = builder.ins().call(func_ref, &[channel_val]);
                 let recv_val = builder.func.dfg.first_result(call_inst);
                 let var = get_or_create_var(var_map, next_var_idx, result);
-                declare_var(builder, declared_vars, var);
+                declare_var(builder, declared_vars, var, result);
                 builder.def_var(var, recv_val);
                 Ok(())
             }
@@ -656,7 +721,7 @@ impl RealCraneliftCodegen {
                 let call_inst = builder.ins().call(func_ref, &[func_ptr, arg_ptr]);
                 let task_handle = builder.func.dfg.first_result(call_inst);
                 let var = get_or_create_var(var_map, next_var_idx, result);
-                declare_var(builder, declared_vars, var);
+                declare_var(builder, declared_vars, var, result);
                 builder.def_var(var, task_handle);
                 Ok(())
             }
@@ -674,7 +739,7 @@ impl RealCraneliftCodegen {
                 let call_inst = builder.ins().call(func_ref, &[task_val]);
                 let await_result = builder.func.dfg.first_result(call_inst);
                 let var = get_or_create_var(var_map, next_var_idx, result);
-                declare_var(builder, declared_vars, var);
+                declare_var(builder, declared_vars, var, result);
                 builder.def_var(var, await_result);
                 Ok(())
             }
@@ -688,7 +753,7 @@ impl RealCraneliftCodegen {
                 let call_inst = builder.ins().call(func_ref, &[]);
                 let group_val = builder.func.dfg.first_result(call_inst);
                 let var = get_or_create_var(var_map, next_var_idx, result);
-                declare_var(builder, declared_vars, var);
+                declare_var(builder, declared_vars, var, result);
                 builder.def_var(var, group_val);
                 Ok(())
             }
@@ -708,7 +773,7 @@ impl RealCraneliftCodegen {
                 let call_inst = builder.ins().call(func_ref, &[group_val, func_ptr, arg_ptr]);
                 let task_val = builder.func.dfg.first_result(call_inst);
                 let var = get_or_create_var(var_map, next_var_idx, result);
-                declare_var(builder, declared_vars, var);
+                declare_var(builder, declared_vars, var, result);
                 builder.def_var(var, task_val);
                 let _ = function; // consumed in future with real function pointers
                 let _ = args;
@@ -728,7 +793,7 @@ impl RealCraneliftCodegen {
                 let call_inst = builder.ins().call(func_ref, &[group_val]);
                 let await_result = builder.func.dfg.first_result(call_inst);
                 let var = get_or_create_var(var_map, next_var_idx, result);
-                declare_var(builder, declared_vars, var);
+                declare_var(builder, declared_vars, var, result);
                 builder.def_var(var, await_result);
                 Ok(())
             }
@@ -761,7 +826,7 @@ impl RealCraneliftCodegen {
                     None => builder.ins().iconst(types::I64, 0),
                 };
                 let var = get_or_create_var(var_map, next_var_idx, result);
-                declare_var(builder, declared_vars, var);
+                declare_var(builder, declared_vars, var, result);
                 builder.def_var(var, result_val);
                 
                  Ok(())
@@ -775,41 +840,28 @@ impl RealCraneliftCodegen {
                 })?;
                 let lhs = builder.use_var(left_var);
                 let rhs = builder.use_var(right_var);
-                let result = match op {
-                    once_mir::MirBinOp::Add => builder.ins().iadd(lhs, rhs),
-                    once_mir::MirBinOp::Sub => builder.ins().isub(lhs, rhs),
-                    once_mir::MirBinOp::Mul => builder.ins().imul(lhs, rhs),
-                    once_mir::MirBinOp::Div => builder.ins().udiv(lhs, rhs),
-                    once_mir::MirBinOp::Eq => {
-                        let cmp = builder.ins().icmp(ir::condcodes::IntCC::Equal, lhs, rhs);
-                        builder.ins().uextend(types::I64, cmp)
-                    }
-                    once_mir::MirBinOp::Ne => {
-                        let cmp = builder.ins().icmp(ir::condcodes::IntCC::NotEqual, lhs, rhs);
-                        builder.ins().uextend(types::I64, cmp)
-                    }
-                    once_mir::MirBinOp::Lt => {
-                        let cmp = builder.ins().icmp(ir::condcodes::IntCC::SignedLessThan, lhs, rhs);
-                        builder.ins().uextend(types::I64, cmp)
-                    }
-                    once_mir::MirBinOp::Le => {
-                        let cmp = builder.ins().icmp(ir::condcodes::IntCC::SignedLessThanOrEqual, lhs, rhs);
-                        builder.ins().uextend(types::I64, cmp)
-                    }
-                    once_mir::MirBinOp::Gt => {
-                        let cmp = builder.ins().icmp(ir::condcodes::IntCC::SignedGreaterThan, lhs, rhs);
-                        builder.ins().uextend(types::I64, cmp)
-                    }
-                    once_mir::MirBinOp::Ge => {
-                        let cmp = builder.ins().icmp(ir::condcodes::IntCC::SignedGreaterThanOrEqual, lhs, rhs);
-                        builder.ins().uextend(types::I64, cmp)
-                    }
-                    once_mir::MirBinOp::And => builder.ins().band(lhs, rhs),
-                    once_mir::MirBinOp::Or => builder.ins().bor(lhs, rhs),
-                    once_mir::MirBinOp::Move => lhs,
+                let result = if *value_type(left) == HirType::Float {
+                    Self::float_binop(builder, op, lhs, rhs)?
+                } else {
+                    Self::int_binop(builder, op, lhs, rhs)
                 };
                 let dest_var = get_or_create_var(var_map, next_var_idx, dest);
-                declare_var(builder, declared_vars, dest_var);
+                declare_var(builder, declared_vars, dest_var, dest);
+                builder.def_var(dest_var, result);
+                Ok(())
+            }
+            MirOp::Neg { value, dest } => {
+                let value_var = *var_map.get(value).ok_or_else(|| {
+                    RealCodegenError::UnsupportedOp("Neg operand not initialized".to_string())
+                })?;
+                let val = builder.use_var(value_var);
+                let result = if *value_type(value) == HirType::Float {
+                    builder.ins().fneg(val)
+                } else {
+                    builder.ins().ineg(val)
+                };
+                let dest_var = get_or_create_var(var_map, next_var_idx, dest);
+                declare_var(builder, declared_vars, dest_var, dest);
                 builder.def_var(dest_var, result);
                 Ok(())
             }
@@ -841,7 +893,7 @@ impl RealCraneliftCodegen {
                 let call_inst = builder.ins().call(func_ref, &[base_val]);
                 let result_val = builder.func.dfg.first_result(call_inst);
                 let dest_var = get_or_create_var(var_map, next_var_idx, dest);
-                declare_var(builder, declared_vars, dest_var);
+                declare_var(builder, declared_vars, dest_var, dest);
                 builder.def_var(dest_var, result_val);
                 Ok(())
             }

@@ -6,6 +6,7 @@
 //! - Row-polymorphic effects
 //! - Type unification and constraint solving
 
+mod assignments;
 pub mod effects;
 
 use once_hir::*;
@@ -75,6 +76,12 @@ pub enum TypeError {
 
     #[error("Non-exhaustive match: the following patterns are not covered: {missing:?}")]
     NonExhaustiveMatch { missing: Vec<String>, span: Option<SourceSpan> },
+
+    #[error("Cannot assign to '{name}': only variables declared with `var` can change")]
+    AssignToImmutable { name: String, span: Option<SourceSpan> },
+
+    #[error("`{keyword}` outside of a loop")]
+    OutsideLoop { keyword: &'static str, span: Option<SourceSpan> },
 }
 
 impl TypeError {
@@ -90,6 +97,8 @@ impl TypeError {
             TypeError::NonLinearInLinearContext(_) => None,
             TypeError::Effect(_) => None,
             TypeError::NonExhaustiveMatch { span, .. } => *span,
+            TypeError::AssignToImmutable { span, .. } => *span,
+            TypeError::OutsideLoop { span, .. } => *span,
             _ => None,
         }
     }
@@ -176,6 +185,8 @@ pub enum Constraint {
     Effect { ty: Type, effects: Vec<String> },
     /// Trait constraint (type must implement trait)
     Trait { ty: Type, trait_name: String, args: Vec<Type> },
+    /// The type must be Int or Float
+    Numeric { ty: Type },
 }
 
 impl Constraint {
@@ -187,6 +198,7 @@ impl Constraint {
             },
             Constraint::Linear { ty } => Constraint::Linear { ty: ty.apply_subst(subst) },
             Constraint::Affine { ty } => Constraint::Affine { ty: ty.apply_subst(subst) },
+            Constraint::Numeric { ty } => Constraint::Numeric { ty: ty.apply_subst(subst) },
             Constraint::RegionOutlives { longer, shorter } => Constraint::RegionOutlives {
                 longer: longer.clone(),
                 shorter: shorter.clone(),
@@ -212,6 +224,7 @@ impl Constraint {
             }
             Constraint::Linear { ty } => ty.free_vars(),
             Constraint::Affine { ty } => ty.free_vars(),
+            Constraint::Numeric { ty } => ty.free_vars(),
             Constraint::RegionOutlives { .. } => HashSet::new(),
             Constraint::Effect { ty, .. } => ty.free_vars(),
             Constraint::Trait { ty, args, .. } => {
@@ -624,6 +637,8 @@ impl TypeChecker {
     pub fn check(&mut self, hir: &HirProgram) -> Result<(), Vec<TypeError>> {
         // Add built-in types to environment
         self.add_builtin_types();
+
+        self.errors.extend(assignments::check(hir));
         
         // First pass: collect struct declarations for field validation
         for item in &hir.items {
@@ -1013,8 +1028,13 @@ impl TypeChecker {
                     });
                 }
 
-                // Generalize local let bindings for HM polymorphism
-                let scheme = self.generalize(env, &value_type);
+                // Generalize local let bindings for HM polymorphism. A `var` keeps one
+                // type, because every assignment to it must agree with every read.
+                let scheme = if let_stmt.mutable {
+                    TypeScheme { vars: vec![], ty: value_type, constraints: vec![] }
+                } else {
+                    self.generalize(env, &value_type)
+                };
                 env.bindings.insert(let_stmt.name.clone(), scheme);
 
                 Ok(Type::Unit)
@@ -1066,6 +1086,7 @@ impl TypeChecker {
             HirExpr::Ident(_, span) => *span,
             HirExpr::Call { span, .. } => *span,
             HirExpr::Binary { span, .. } => *span,
+            HirExpr::Unary { span, .. } => *span,
             HirExpr::Block(_, span) => *span,
             HirExpr::If { span, .. } => *span,
             HirExpr::Match { span, .. } => *span,
@@ -1140,9 +1161,21 @@ impl TypeChecker {
                         Ok(Type::Bool)
                     }
                     HirBinaryOp::Add | HirBinaryOp::Sub
-                    | HirBinaryOp::Mul | HirBinaryOp::Div
-                    | HirBinaryOp::Assign => Ok(left_type),
+                    | HirBinaryOp::Mul | HirBinaryOp::Div => Ok(left_type),
+                    HirBinaryOp::Rem => {
+                        env.add_constraint(Constraint::Equal {
+                            left: left_type,
+                            right: Type::Int,
+                        });
+                        Ok(Type::Int)
+                    }
+                    HirBinaryOp::Assign => Ok(Type::Unit),
                 }
+            }
+            HirExpr::Unary { op: HirUnaryOp::Neg, operand, .. } => {
+                let ty = self.check_expr_with_env(operand, env)?;
+                env.add_constraint(Constraint::Numeric { ty: ty.clone() });
+                Ok(ty)
             }
             HirExpr::Block(block, _) => self.check_block(block, env),
             HirExpr::If { condition, then_branch, else_branch, .. } => {
@@ -1500,6 +1533,7 @@ impl TypeChecker {
         let mut subst = Substitution::empty();
         let constraints = std::mem::take(&mut self.env.constraints);
         let mut trait_constraints = Vec::new();
+        let mut numeric_types = Vec::new();
 
         for constraint in constraints {
             let constraint = constraint.apply_subst(&subst);
@@ -1545,6 +1579,7 @@ impl TypeChecker {
                 Constraint::Trait { .. } => {
                     trait_constraints.push(constraint);
                 }
+                Constraint::Numeric { ty } => numeric_types.push(ty),
             }
         }
 
@@ -1563,6 +1598,17 @@ impl TypeChecker {
                         });
                     }
                 }
+            }
+        }
+
+        for ty in numeric_types {
+            let ty = ty.apply_subst(&subst);
+            if !matches!(ty, Type::Int | Type::Float | Type::Var(_)) {
+                self.errors.push(TypeError::TypeMismatch {
+                    expected: "Int or Float".to_string(),
+                    found: ty.to_string(),
+                    span: None,
+                });
             }
         }
 

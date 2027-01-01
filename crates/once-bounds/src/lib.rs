@@ -173,6 +173,7 @@ impl BoundsChecker {
     /// Check bounds for an expression
     fn check_expr(&mut self, expr: &HirExpr) -> Result<(), BoundsError> {
         match expr {
+            HirExpr::Unary { operand, .. } => self.check_expr(operand)?,
             HirExpr::Binary { left, op: _, right, .. } => {
                 self.check_expr(left)?;
                 self.check_expr(right)?;

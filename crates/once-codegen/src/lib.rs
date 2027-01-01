@@ -15,6 +15,7 @@ use thiserror::Error;
 
 // Real Cranelift integration
 pub mod real_cranelift;
+mod value_types;
 pub use real_cranelift::{RealCraneliftCodegen, RealCodegenError};
 
 /// Code generation errors
@@ -169,6 +170,8 @@ pub enum Instruction {
     Sub { dest: String, left: String, right: String, ty: Type },
     Mul { dest: String, left: String, right: String, ty: Type },
     Div { dest: String, left: String, right: String, ty: Type },
+    Rem { dest: String, left: String, right: String, ty: Type },
+    Neg { dest: String, value: String, ty: Type },
     /// Comparison operations
     Eq { dest: String, left: String, right: String, ty: Type },
     Ne { dest: String, left: String, right: String, ty: Type },
@@ -463,6 +466,7 @@ impl CodeGenerator {
                     once_mir::MirBinOp::Sub => Instruction::Sub { dest: dest_reg, left: left_reg, right: right_reg, ty: op_ty },
                     once_mir::MirBinOp::Mul => Instruction::Mul { dest: dest_reg, left: left_reg, right: right_reg, ty: op_ty },
                     once_mir::MirBinOp::Div => Instruction::Div { dest: dest_reg, left: left_reg, right: right_reg, ty: op_ty },
+                    once_mir::MirBinOp::Rem => Instruction::Rem { dest: dest_reg, left: left_reg, right: right_reg, ty: op_ty },
                     once_mir::MirBinOp::Eq => Instruction::Eq { dest: dest_reg, left: left_reg, right: right_reg, ty: cmp_ty },
                     once_mir::MirBinOp::Ne => Instruction::Ne { dest: dest_reg, left: left_reg, right: right_reg, ty: cmp_ty },
                     once_mir::MirBinOp::Lt => Instruction::Lt { dest: dest_reg, left: left_reg, right: right_reg, ty: cmp_ty },
@@ -472,6 +476,13 @@ impl CodeGenerator {
                     once_mir::MirBinOp::And | once_mir::MirBinOp::Or | once_mir::MirBinOp::Move => Instruction::Move { dest: dest_reg, src: left_reg, ty: op_ty },
                 };
                 instructions.push(instr);
+            }
+            MirOp::Neg { value, dest } => {
+                instructions.push(Instruction::Neg {
+                    dest: self.get_register(dest),
+                    value: self.get_register(value),
+                    ty: self.infer_type_for_location(value, mir_fn),
+                });
             }
             MirOp::ChannelSend { channel, value } => {
                 let channel_reg = self.get_register(channel);

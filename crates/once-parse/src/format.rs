@@ -240,11 +240,17 @@ fn format_stmt(stmt: &Stmt, depth: usize, out: &mut String) {
     }
 }
 
+/// Format a float with a decimal point, since `2` would read back as an Int.
+fn format_float(n: f64) -> String {
+    let text = n.to_string();
+    if text.contains('.') { text } else { format!("{}.0", text) }
+}
+
 fn format_expr(expr: &Expr, depth: usize, _inline: bool, out: &mut String) {
     match expr {
         Expr::Literal(l, _) => match l {
             Literal::Int(n) => out.push_str(&n.to_string()),
-            Literal::Float(n) => out.push_str(&n.to_string()),
+            Literal::Float(n) => out.push_str(&format_float(*n)),
             Literal::String(s) => out.push_str(&format!("\"{}\"", s)),
             Literal::Bool(b) => out.push_str(&b.to_string()),
             Literal::Unit => out.push_str("()"),
@@ -266,6 +272,7 @@ fn format_expr(expr: &Expr, depth: usize, _inline: bool, out: &mut String) {
                 BinaryOp::Sub => "-",
                 BinaryOp::Mul => "*",
                 BinaryOp::Div => "/",
+                BinaryOp::Rem => "%",
                 BinaryOp::Eq => "==",
                 BinaryOp::Ne => "!=",
                 BinaryOp::Lt => "<",
@@ -275,9 +282,21 @@ fn format_expr(expr: &Expr, depth: usize, _inline: bool, out: &mut String) {
                 BinaryOp::And => "&&",
                 BinaryOp::Or => "||",
                 BinaryOp::Assign => "=",
+                BinaryOp::AddAssign => "+=",
+                BinaryOp::SubAssign => "-=",
+                BinaryOp::MulAssign => "*=",
+                BinaryOp::DivAssign => "/=",
+                BinaryOp::RemAssign => "%=",
             });
             out.push(' ');
             format_expr(right, depth, true, out);
+        }
+        Expr::Unary { op: UnaryOp::Neg, operand, .. } => {
+            out.push('-');
+            let parens = matches!(operand.as_ref(), Expr::Binary { .. });
+            if parens { out.push('('); }
+            format_expr(operand, depth, true, out);
+            if parens { out.push(')'); }
         }
         Expr::Block(b, _) => format_block(b, depth, false, out),
         Expr::If { condition, then_branch, else_branch, .. } => {
@@ -357,7 +376,7 @@ fn format_pattern(pat: &Pattern, out: &mut String) {
     match pat {
         Pattern::Literal(l) => match l {
             Literal::Int(n) => out.push_str(&n.to_string()),
-            Literal::Float(n) => out.push_str(&n.to_string()),
+            Literal::Float(n) => out.push_str(&format_float(*n)),
             Literal::String(s) => out.push_str(&format!("\"{}\"", s)),
             Literal::Bool(b) => out.push_str(&b.to_string()),
             Literal::Unit => out.push_str("()"),

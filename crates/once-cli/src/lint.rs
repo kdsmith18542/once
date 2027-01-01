@@ -80,6 +80,7 @@ fn check_dead_code(hir: &HirProgram, warnings: &mut Vec<LintWarning>) {
                     collect_calls_in_expr(a, called);
                 }
             }
+            HirExpr::Unary { operand, .. } => collect_calls_in_expr(operand, called),
             HirExpr::Binary { left, right, .. } => {
                 collect_calls_in_expr(left, called);
                 collect_calls_in_expr(right, called);
@@ -181,6 +182,7 @@ fn check_unused_imports(hir: &HirProgram, warnings: &mut Vec<LintWarning>) {
                     collect_idents_in_expr(a, used);
                 }
             }
+            HirExpr::Unary { operand, .. } => collect_idents_in_expr(operand, used),
             HirExpr::Binary { left, right, .. } => {
                 collect_idents_in_expr(left, used);
                 collect_idents_in_expr(right, used);
@@ -288,6 +290,7 @@ fn check_unused_variables(hir: &HirProgram, warnings: &mut Vec<LintWarning>) {
                     used.insert(function.clone());
                     for a in args { collect_idents_in_expr_light(a, used); }
                 }
+                HirExpr::Unary { operand, .. } => collect_idents_in_expr_light(operand, used),
                 HirExpr::Binary { left, right, .. } => {
                     collect_idents_in_expr_light(left, used);
                     collect_idents_in_expr_light(right, used);
@@ -628,6 +631,7 @@ fn collect_calls_in_expr_lint(expr: &HirExpr, called: &mut HashSet<String>) {
                 collect_calls_in_expr_lint(a, called);
             }
         }
+        HirExpr::Unary { operand, .. } => collect_calls_in_expr_lint(operand, called),
         HirExpr::Binary { left, right, .. } => {
             collect_calls_in_expr_lint(left, called);
             collect_calls_in_expr_lint(right, called);
