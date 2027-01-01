@@ -17,6 +17,10 @@ use cranelift_object::{ObjectBuilder, ObjectModule};
 use cranelift_native::builder as native_builder;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 
+/// Size in bytes of the header before an array's first element. The header
+/// holds two words, and the second is the length read by `once_runtime_load_length`.
+const ARRAY_HEADER_SIZE: i32 = 16;
+
 /// Code generation errors for the real Cranelift backend.
 #[derive(Error, Debug, Clone)]
 pub enum RealCodegenError {
@@ -324,6 +328,12 @@ impl RealCraneliftCodegen {
         let mut current_terminated = false;
 
         for stmt in &mir_fn.body.statements {
+            // A filled block takes no more instructions, so put unreachable code in its own block
+            if current_terminated && !matches!(stmt.op, MirOp::Label { .. }) {
+                let unreachable_block = builder.create_block();
+                builder.switch_to_block(unreachable_block);
+                current_terminated = false;
+            }
             match &stmt.op {
                 MirOp::Label { id } => {
                     let new_block = *label_blocks.get(id).ok_or_else(|| 
@@ -352,6 +362,8 @@ impl RealCraneliftCodegen {
                     current_terminated = true;
                 }
                 MirOp::Return { value } => {
+                    // A Unit function has no return value in its signature
+                    let value = value.as_ref().filter(|_| mir_fn.return_type != HirType::Unit);
                     if let Some(loc) = value {
                         let var = *var_map.get(loc).ok_or_else(|| 
                             RealCodegenError::UnsupportedOp(format!("Return variable not found: {:?}", loc)))?;
@@ -494,7 +506,7 @@ impl RealCraneliftCodegen {
                     let offset = builder.ins().ishl(idx_val, three);
                     let addr = builder.ins().iadd(base_ptr, offset);
                     let flags = ir::MemFlags::trusted();
-                    val = builder.ins().load(types::I64, flags, addr, 0);
+                    val = builder.ins().load(types::I64, flags, addr, ARRAY_HEADER_SIZE);
                 } else {
                     let from_var = *var_map.get(from).ok_or_else(|| {
                         RealCodegenError::UnsupportedOp(format!("Move from uninitialized variable: {:?}", from))
@@ -743,7 +755,11 @@ impl RealCraneliftCodegen {
                 }
                 
                 let call_inst = builder.ins().call(func_ref, &arg_values);
-                let result_val = builder.func.dfg.first_result(call_inst);
+                let result_val = match builder.inst_results(call_inst).first() {
+                    Some(value) => *value,
+                    // Functions returning Unit have no result
+                    None => builder.ins().iconst(types::I64, 0),
+                };
                 let var = get_or_create_var(var_map, next_var_idx, result);
                 declare_var(builder, declared_vars, var);
                 builder.def_var(var, result_val);

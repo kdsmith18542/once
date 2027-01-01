@@ -11,6 +11,8 @@ pub mod effects;
 use once_hir::*;
 use once_linear::{LinearityChecker, LinearityError};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::fmt;
 use thiserror::Error;
 
@@ -489,8 +491,9 @@ pub struct TypeEnv {
     pub bindings: HashMap<String, TypeScheme>,
     /// Type constraints
     pub constraints: Vec<Constraint>,
-    /// Next type variable ID
-    pub next_var_id: usize,
+    /// Next type variable ID, shared by every clone of this environment so that
+    /// variables created in different scopes never collide
+    next_var_id: Arc<AtomicUsize>,
     /// Region constraints
     pub region_constraints: Vec<(Region, Region)>,
 }
@@ -500,15 +503,13 @@ impl TypeEnv {
         Self {
             bindings: HashMap::new(),
             constraints: Vec::new(),
-            next_var_id: 0,
+            next_var_id: Arc::new(AtomicUsize::new(0)),
             region_constraints: Vec::new(),
         }
     }
 
     pub fn fresh_var(&mut self) -> TypeVar {
-        let var = TypeVar(self.next_var_id);
-        self.next_var_id += 1;
-        var
+        TypeVar(self.next_var_id.fetch_add(1, Ordering::Relaxed))
     }
 
     pub fn fresh_region(&mut self, name: String) -> Region {
@@ -564,6 +565,8 @@ pub struct TypeChecker {
     pub structs: HashMap<String, HirStructDecl>,
     /// Registered type (enum) declarations
     pub type_decls: HashMap<String, HirTypeDecl>,
+    /// Signatures of the program's functions
+    functions: HashMap<String, TypeScheme>,
 }
 
 impl TypeChecker {
@@ -577,6 +580,7 @@ impl TypeChecker {
             hole_variables: Vec::new(),
             structs: HashMap::new(),
             type_decls: HashMap::new(),
+            functions: HashMap::new(),
         }
     }
 
@@ -631,6 +635,14 @@ impl TypeChecker {
             }
         }
         
+        // Second pass: collect function signatures, so calls can precede definitions
+        for item in &hir.items {
+            if let HirItem::FnDecl(fn_decl) = item {
+                let signature = self.fn_signature(fn_decl);
+                self.functions.insert(fn_decl.name.clone(), signature);
+            }
+        }
+
         // Type check all items
         for item in &hir.items {
             self.check_item(item)?;
@@ -826,10 +838,60 @@ impl TypeChecker {
         Ok(())
     }
 
+    /// Build the type scheme that callers of a function see.
+    fn fn_signature(&mut self, fn_decl: &HirFnDecl) -> TypeScheme {
+        // Type parameters resolve to type variables while the signature is converted
+        let outer_bindings = self.env.bindings.clone();
+        let hole_count = self.hole_variables.len();
+        let mut vars = Vec::new();
+        let mut constraints = Vec::new();
+        for param in &fn_decl.type_params {
+            let var = self.env.fresh_var();
+            for bound in &param.bounds {
+                if let Type::UserDefined { name, .. } = self.hir_type_to_type(bound) {
+                    constraints.push(Constraint::Trait {
+                        ty: Type::Var(var.clone()),
+                        trait_name: name,
+                        args: vec![],
+                    });
+                }
+            }
+            self.env.bindings.insert(param.name.clone(), TypeScheme {
+                vars: vec![],
+                ty: Type::Var(var.clone()),
+                constraints: vec![],
+            });
+            vars.push(var);
+        }
+
+        let params = fn_decl.params.iter()
+            .map(|param| match &param.type_annotation {
+                Some(ty) => self.hir_type_to_type(ty),
+                None => Type::Var(self.env.fresh_var()),
+            })
+            .collect();
+        let return_type = match &fn_decl.return_type {
+            Some(ty) => self.hir_type_to_type(ty),
+            None => Type::Var(self.env.fresh_var()),
+        };
+        self.env.bindings = outer_bindings;
+        if !vars.is_empty() {
+            // The body of a generic function records its own holes
+            self.hole_variables.truncate(hole_count);
+        }
+
+        TypeScheme {
+            vars,
+            ty: Type::Function { params, return_type: Box::new(return_type) },
+            constraints,
+        }
+    }
+
     fn check_fn_decl(&mut self, fn_decl: &HirFnDecl) -> Result<(), Vec<TypeError>> {
         // Create new environment for function with built-ins
         let mut fn_env = self.env.clone();
         self.add_builtin_types_to_env(&mut fn_env);
+        fn_env.bindings.extend(self.functions.clone());
         
         // ONCE-003 §2.3: Top-level functions MUST have explicit return type annotations.
         if fn_decl.return_type.is_none() {
@@ -862,13 +924,25 @@ impl TypeChecker {
         }
 
         // Add parameters to environment
-        for param in &fn_decl.params {
-            let param_type = if let Some(ty) = &param.type_annotation {
-                self.hir_type_to_type(ty)
-            } else {
-                Type::Var(fn_env.fresh_var())
-            };
-            
+        // The body and the callers share the types in the signature, so an inferred
+        // type is the same for both. Type parameters are opaque within the body.
+        let signature = self.functions.get(&fn_decl.name).map(|scheme| scheme.ty.clone());
+        let (param_types, expected_ret) = match signature {
+            Some(Type::Function { params, return_type }) if fn_decl.type_params.is_empty() => {
+                (params, *return_type)
+            }
+            _ => {
+                let params = fn_decl.params.iter()
+                    .map(|param| match &param.type_annotation {
+                        Some(ty) => self.hir_type_to_type(ty),
+                        None => Type::Var(fn_env.fresh_var()),
+                    })
+                    .collect();
+                let return_type = fn_decl.return_type.clone().unwrap_or(HirType::Unit);
+                (params, self.hir_type_to_type(&return_type))
+            }
+        };
+        for (param, param_type) in fn_decl.params.iter().zip(param_types) {
             fn_env.bindings.insert(param.name.clone(), TypeScheme {
                 vars: vec![],
                 ty: param_type,
@@ -880,13 +954,10 @@ impl TypeChecker {
         let body_type = self.check_block(&fn_decl.body, &mut fn_env)?;
         
         // Check return type
-        if let Some(ret_ty) = &fn_decl.return_type {
-            let expected_ret = self.hir_type_to_type(ret_ty);
-            fn_env.add_constraint(Constraint::Equal {
-                left: body_type,
-                right: expected_ret,
-            });
-        }
+        fn_env.add_constraint(Constraint::Equal {
+            left: body_type,
+            right: expected_ret,
+        });
         
         // Add all collected constraints to main checker to be solved
         self.env.constraints.extend(fn_env.constraints);
@@ -918,11 +989,14 @@ impl TypeChecker {
 
     fn check_block(&mut self, block: &HirBlock, env: &mut TypeEnv) -> Result<Type, Vec<TypeError>> {
         let mut last_type = Type::Unit;
+        let outer_bindings = env.bindings.clone();
         
         for stmt in &block.statements {
             last_type = self.check_stmt(stmt, env)?;
         }
         
+        // Variables declared in the block end with it
+        env.bindings = outer_bindings;
         Ok(last_type)
     }
 
@@ -961,6 +1035,7 @@ impl TypeChecker {
                 // Add binding to environment for the body (mark as linear)
                 // Linear types are represented with Linear wrapper in our type system
                 let linear_type = Type::Linear(Box::new(init_type.clone()));
+                let outer_bindings = env.bindings.clone();
                 env.bindings.insert(using_stmt.name.clone(), TypeScheme {
                     vars: vec![],
                     ty: linear_type,
@@ -971,6 +1046,7 @@ impl TypeChecker {
                 for stmt in &using_stmt.body.statements {
                     self.check_stmt(stmt, env)?;
                 }
+                env.bindings = outer_bindings;
                 
                 Ok(Type::Unit)
             }
@@ -1042,7 +1118,7 @@ impl TypeChecker {
                 
                 Ok(return_type)
             }
-            HirExpr::Binary { left, op: _, right, .. } => {
+            HirExpr::Binary { left, op, right, .. } => {
                 let left_type = self.check_expr_with_env(left, env)?;
                 let right_type = self.check_expr_with_env(right, env)?;
                 
@@ -1052,7 +1128,21 @@ impl TypeChecker {
                     right: right_type,
                 });
                 
-                Ok(left_type)
+                match op {
+                    HirBinaryOp::Eq | HirBinaryOp::Ne
+                    | HirBinaryOp::Lt | HirBinaryOp::Le
+                    | HirBinaryOp::Gt | HirBinaryOp::Ge => Ok(Type::Bool),
+                    HirBinaryOp::And | HirBinaryOp::Or => {
+                        env.add_constraint(Constraint::Equal {
+                            left: left_type,
+                            right: Type::Bool,
+                        });
+                        Ok(Type::Bool)
+                    }
+                    HirBinaryOp::Add | HirBinaryOp::Sub
+                    | HirBinaryOp::Mul | HirBinaryOp::Div
+                    | HirBinaryOp::Assign => Ok(left_type),
+                }
             }
             HirExpr::Block(block, _) => self.check_block(block, env),
             HirExpr::If { condition, then_branch, else_branch, .. } => {
