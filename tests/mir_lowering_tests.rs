@@ -112,8 +112,8 @@ fn test_mir_match_lowering() {
                             value: Some(HirExpr::Match {
                                 expr: Box::new(HirExpr::Literal(HirLiteral::Int(1), None)),
                                 arms: vec![
-                                    (HirPattern::Literal(HirLiteral::Int(1)), HirExpr::Literal(HirLiteral::Int(10), None)),
-                                    (HirPattern::Wildcard, HirExpr::Literal(HirLiteral::Int(0), None)),
+                                    HirMatchArm { pattern: HirPattern::Literal(HirLiteral::Int(1)), guard: None, body: HirExpr::Literal(HirLiteral::Int(10), None) },
+                                    HirMatchArm { pattern: HirPattern::Wildcard, guard: None, body: HirExpr::Literal(HirLiteral::Int(0), None) },
                                 ],
                                 span: None,
                             }),
