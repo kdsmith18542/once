@@ -234,6 +234,9 @@ pub struct MirGenerator {
     errors: Vec<MirError>,
     /// Maps variant names to their discriminant index across all enum types
     variant_discriminants: HashMap<String, usize>,
+    /// Variables in scope, innermost scope last. `None` marks a name that is
+    /// bound but has no storage, such as a field of an enum variant pattern.
+    scopes: Vec<HashMap<String, Option<MirLocation>>>,
 }
 
 impl MirGenerator {
@@ -245,7 +248,45 @@ impl MirGenerator {
             region_dag: None,
             errors: Vec::new(),
             variant_discriminants: HashMap::new(),
+            scopes: Vec::new(),
         }
+    }
+
+    fn push_scope(&mut self) {
+        self.scopes.push(HashMap::new());
+    }
+
+    fn pop_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    /// Bind a name in the innermost scope, shadowing any earlier binding.
+    fn bind(&mut self, name: &str, location: Option<MirLocation>) {
+        if let Some(scope) = self.scopes.last_mut() {
+            scope.insert(name.to_string(), location);
+        }
+    }
+
+    /// Allocate a new local slot, unique within the current function.
+    fn fresh_local(&mut self) -> MirLocation {
+        let local = MirLocation::Local(self.next_local);
+        self.next_local += 1;
+        local
+    }
+
+    fn lookup(&self, name: &str) -> Option<&Option<MirLocation>> {
+        self.scopes.iter().rev().find_map(|scope| scope.get(name))
+    }
+
+    /// Copy `from` into a new temporary, so that it is the most recent one.
+    /// Callers read the value of an expression from the last temporary.
+    fn push_result(&self, from: MirLocation, statements: &mut Vec<MirStmt>, temp_count: &mut usize) {
+        statements.push(MirStmt {
+            op: MirOp::Move { from, to: MirLocation::Temp(*temp_count) },
+            span: Span::new(0, 0, 0, 0),
+            region: None,
+        });
+        *temp_count += 1;
     }
 
     fn fresh_label(&mut self) -> usize {
@@ -315,17 +356,20 @@ impl MirGenerator {
 
     fn generate_function(&mut self, fn_decl: &HirFnDecl) -> Result<MirFunction, Vec<MirError>> {
         let mut statements = Vec::new();
-        let mut local_count = 0;
         let mut temp_count = 0;
+        self.next_local = 0;
+        self.scopes.clear();
+        self.push_scope();
 
         // Generate parameter locations
         let mut params = Vec::new();
-        for param in fn_decl.params.iter() {
+        for (i, param) in fn_decl.params.iter().enumerate() {
+            self.bind(&param.name, Some(MirLocation::Param(i)));
             params.push((param.name.clone(), param.type_annotation.clone().unwrap_or(HirType::Unit)));
         }
 
         // Generate function body
-        let body = self.generate_block(&fn_decl.body, &mut statements, &mut local_count, &mut temp_count)?;
+        let body = self.generate_block(&fn_decl.body, &mut statements, &mut temp_count)?;
 
         // Add implicit return if the last statement isn't a return
         let mut statements = body.statements.clone();
@@ -352,7 +396,7 @@ impl MirGenerator {
                 statements,
                 region: None,
             },
-            local_count,
+            local_count: self.next_local,
             temp_count,
         })
     }
@@ -371,15 +415,16 @@ impl MirGenerator {
         &mut self,
         block: &HirBlock,
         statements: &mut Vec<MirStmt>,
-        local_count: &mut usize,
         temp_count: &mut usize,
     ) -> Result<MirBlock, Vec<MirError>> {
         let mut block_statements = Vec::new();
 
+        self.push_scope();
         for stmt in &block.statements {
-            let stmt_ops = self.generate_stmt(stmt, local_count, temp_count)?;
+            let stmt_ops = self.generate_stmt(stmt, temp_count)?;
             block_statements.extend(stmt_ops);
         }
+        self.pop_scope();
 
         statements.extend(block_statements.clone());
 
@@ -389,24 +434,49 @@ impl MirGenerator {
         })
     }
 
+    /// Generate a block used as an expression, leaving its value in the last temporary.
+    fn generate_value_block(
+        &mut self,
+        block: &HirBlock,
+        statements: &mut Vec<MirStmt>,
+        temp_count: &mut usize,
+    ) -> Result<(), Vec<MirError>> {
+        self.generate_block(block, statements, temp_count)?;
+        let has_value = match block.statements.last() {
+            Some(HirStmt::Expr(_)) => true,
+            Some(HirStmt::Return(return_stmt)) => return_stmt.value.is_some(),
+            _ => false,
+        };
+        if !has_value {
+            statements.push(MirStmt {
+                op: MirOp::LoadLiteral {
+                    value: MirValue::Unit,
+                    dest: MirLocation::Temp(*temp_count),
+                },
+                span: Span::new(0, 0, 0, 0),
+                region: None,
+            });
+            *temp_count += 1;
+        }
+        Ok(())
+    }
+
     fn generate_stmt(
         &mut self,
         stmt: &HirStmt,
-        local_count: &mut usize,
         temp_count: &mut usize,
     ) -> Result<Vec<MirStmt>, Vec<MirError>> {
         let mut statements = Vec::new();
 
         match stmt {
             HirStmt::Let(let_stmt) => {
-                // Allocate local for the variable
-                let local_id = *local_count;
-                *local_count += 1;
-                let local = MirLocation::Local(local_id);
-
-                // Generate operations for the value expression
+                // Generate the value first: it may read an earlier variable of the same name
                 let value_ops = self.generate_expr(&let_stmt.value, temp_count)?;
                 statements.extend(value_ops);
+
+                // Allocate local for the variable
+                let local = self.fresh_local();
+                self.bind(&let_stmt.name, Some(local.clone()));
 
                 // Move the result to the local
                 let result_temp = MirLocation::Temp(*temp_count - 1);
@@ -455,9 +525,7 @@ impl MirGenerator {
                 statements.extend(init_ops);
                 
                 // Allocate local for the variable
-                let local_id = *local_count;
-                *local_count += 1;
-                let local = MirLocation::Local(local_id);
+                let local = self.fresh_local();
                 
                 // Move init result to local
                 let result_temp = MirLocation::Temp(*temp_count - 1);
@@ -471,10 +539,13 @@ impl MirGenerator {
                 });
                 
                 // Generate body statements
+                self.push_scope();
+                self.bind(&using_stmt.name, Some(local.clone()));
                 for stmt in &using_stmt.body.statements {
-                    let body_ops = self.generate_stmt(stmt, local_count, temp_count)?;
+                    let body_ops = self.generate_stmt(stmt, temp_count)?;
                     statements.extend(body_ops);
                 }
+                self.pop_scope();
                 
                 // Generate consume/drop at end of using block
                 statements.push(MirStmt {
@@ -559,24 +630,28 @@ impl MirGenerator {
                 }
             }
             HirExpr::Ident(name, _) => {
-                // Look up variable location (simplified - in real implementation would use symbol table)
-                let temp_id = *temp_count;
-                *temp_count += 1;
-                let temp = MirLocation::Temp(temp_id);
-
-                // Generate variable loading operation
-                // For now, assume variables are stored in local slots
-                let local_slot = self.get_variable_slot(name);
-                statements.push(MirStmt {
-                    op: MirOp::Move {
-                        from: MirLocation::Local(local_slot),
-                        to: temp,
-                    },
-                    span: Span::new(0, 0, 0, 0),
-                    region: None,
-                });
+                let location = match self.lookup(name) {
+                    Some(Some(location)) => location.clone(),
+                    Some(None) => {
+                        return Err(vec![MirError::GenerationFailed(format!(
+                            "reading the variant field `{}` is not supported yet", name
+                        ))]);
+                    }
+                    None => {
+                        return Err(vec![MirError::GenerationFailed(format!(
+                            "`{}` is not a local variable or parameter", name
+                        ))]);
+                    }
+                };
+                self.push_result(location, &mut statements, temp_count);
             }
             HirExpr::Call { function, args, .. } => {
+                if self.lookup(function).is_some() {
+                    return Err(vec![MirError::GenerationFailed(format!(
+                        "calling the function value `{}` is not supported yet", function
+                    ))]);
+                }
+
                 // Generate operations for arguments
                 let mut arg_locations = Vec::new();
                 for arg in args {
@@ -640,8 +715,7 @@ impl MirGenerator {
                 });
             }
             HirExpr::Block(block, _) => {
-                let _block_ops = self.generate_block(block, &mut statements, &mut 0, temp_count)?;
-                // statements already extended by generate_block
+                self.generate_value_block(block, &mut statements, temp_count)?;
             }
             HirExpr::If { condition, then_branch, else_branch, .. } => {
                 // Generate condition
@@ -675,8 +749,7 @@ impl MirGenerator {
                     span: Span::new(0, 0, 0, 0),
                     region: None,
                 });
-                let _then_ops = self.generate_block(then_branch, &mut statements, &mut 0, temp_count)?;
-                // statements already extended by generate_block
+                self.generate_value_block(then_branch, &mut statements, temp_count)?;
                 // Move last value to result
                 statements.push(MirStmt {
                     op: MirOp::Move {
@@ -732,6 +805,7 @@ impl MirGenerator {
                     span: Span::new(0, 0, 0, 0),
                     region: None,
                 });
+                self.push_result(result_temp, &mut statements, temp_count);
             }
             HirExpr::Match { expr, arms, .. } => {
                 let scrutinee_ops = self.generate_expr(expr, temp_count)?;
@@ -745,6 +819,7 @@ impl MirGenerator {
                 for arm in arms {
                     let arm_label = self.fresh_label();
                     let next_label = self.fresh_label();
+                    self.push_scope();
 
                     match &arm.pattern {
                         HirPattern::Literal(lit) => {
@@ -781,18 +856,19 @@ impl MirGenerator {
                                 region: None,
                             });
                         }
-                        HirPattern::Ident(_name) => {
+                        HirPattern::Ident(name) => {
                             // Bind scrutinee value to a local slot, then always match
                             let bind_temp = MirLocation::Temp(*temp_count);
                             *temp_count += 1;
                             statements.push(MirStmt {
                                 op: MirOp::Move {
                                     from: scrutinee_temp.clone(),
-                                    to: bind_temp,
+                                    to: bind_temp.clone(),
                                 },
                                 span: Span::new(0, 0, 0, 0),
                                 region: None,
                             });
+                            self.bind(name, Some(bind_temp));
                             statements.push(MirStmt {
                                 op: MirOp::Jump { target: arm_label },
                                 span: Span::new(0, 0, 0, 0),
@@ -840,8 +916,9 @@ impl MirGenerator {
                                 span: Span::new(0, 0, 0, 0),
                                 region: None,
                             });
-                            let _ = fields;
-                            let _ = name;
+                            for field in fields {
+                                self.bind_variant_field(field);
+                            }
                         }
                     }
 
@@ -882,6 +959,7 @@ impl MirGenerator {
                     }
                     let arm_ops = self.generate_expr(&arm.body, temp_count)?;
                     statements.extend(arm_ops);
+                    self.pop_scope();
                     statements.push(MirStmt {
                         op: MirOp::Move {
                             from: MirLocation::Temp(*temp_count - 1),
@@ -910,6 +988,7 @@ impl MirGenerator {
                     span: Span::new(0, 0, 0, 0),
                     region: None,
                 });
+                self.push_result(result_temp, &mut statements, temp_count);
             }
             HirExpr::For { item, collection, body, .. } => {
                 // Generate collection
@@ -1003,10 +1082,12 @@ impl MirGenerator {
                     span: Span::new(0, 0, 0, 0),
                     region: None,
                 });
-                let _ = item;
 
                 // Execute body
-                let _body_ops = self.generate_block(body, &mut statements, &mut 0, temp_count)?;
+                self.push_scope();
+                self.bind(item, Some(item_temp));
+                let _body_ops = self.generate_block(body, &mut statements, temp_count)?;
+                self.pop_scope();
 
                 // idx = idx + 1
                 let new_idx = MirLocation::Temp(*temp_count);
@@ -1044,18 +1125,14 @@ impl MirGenerator {
                 statements.push(MirStmt {
                     op: MirOp::LoadLiteral {
                         value: MirValue::Unit,
-                        dest: result_temp,
+                        dest: result_temp.clone(),
                     },
                     span: Span::new(0, 0, 0, 0),
                     region: None,
                 });
+                self.push_result(result_temp, &mut statements, temp_count);
             }
             HirExpr::While { condition, body, .. } => {
-                // Generate condition evaluation
-                let cond_ops = self.generate_expr(condition, temp_count)?;
-                statements.extend(cond_ops);
-                let _cond_temp = MirLocation::Temp(*temp_count - 1);
-
                 let loop_start = self.fresh_label();
                 let loop_body = self.fresh_label();
                 let loop_end = self.fresh_label();
@@ -1070,13 +1147,12 @@ impl MirGenerator {
                     span: Span::new(0, 0, 0, 0),
                     region: None,
                 });
-                // Re-evaluate condition each iteration
-                let cond_ops2 = self.generate_expr(condition, temp_count)?;
-                statements.extend(cond_ops2);
-                let cond_temp2 = MirLocation::Temp(*temp_count - 1);
+                let cond_ops = self.generate_expr(condition, temp_count)?;
+                statements.extend(cond_ops);
+                let cond_temp = MirLocation::Temp(*temp_count - 1);
                 statements.push(MirStmt {
                     op: MirOp::Branch {
-                        condition: cond_temp2,
+                        condition: cond_temp,
                         true_target: loop_body,
                         false_target: loop_end,
                     },
@@ -1090,7 +1166,7 @@ impl MirGenerator {
                     span: Span::new(0, 0, 0, 0),
                     region: None,
                 });
-                let _body_ops = self.generate_block(body, &mut statements, &mut 0, temp_count)?;
+                let _body_ops = self.generate_block(body, &mut statements, temp_count)?;
                 // Jump back to condition check
                 statements.push(MirStmt {
                     op: MirOp::Jump { target: loop_start },
@@ -1107,11 +1183,12 @@ impl MirGenerator {
                 statements.push(MirStmt {
                     op: MirOp::LoadLiteral {
                         value: MirValue::Unit,
-                        dest: result_temp,
+                        dest: result_temp.clone(),
                     },
                     span: Span::new(0, 0, 0, 0),
                     region: None,
                 });
+                self.push_result(result_temp, &mut statements, temp_count);
             }
             HirExpr::Index { base, index, .. } => {
                 // Generate operations for base and index
@@ -1123,11 +1200,21 @@ impl MirGenerator {
                 statements.extend(index_ops);
                 let index_temp = MirLocation::Temp(*temp_count - 1);
 
-                // Emit bounds check
+                // Check the index against the length stored in the array header
+                let length_temp = MirLocation::Temp(*temp_count);
+                *temp_count += 1;
+                statements.push(MirStmt {
+                    op: MirOp::LoadLength {
+                        base: base_temp.clone(),
+                        dest: length_temp.clone(),
+                    },
+                    span: Span::new(0, 0, 0, 0),
+                    region: None,
+                });
                 statements.push(MirStmt {
                     op: MirOp::BoundsCheck {
                         index: index_temp.clone(),
-                        bound: base_temp.clone(),
+                        bound: length_temp,
                         proven: false,
                     },
                     span: Span::new(0, 0, 0, 0),
@@ -1315,24 +1402,26 @@ impl MirGenerator {
             let mut new_statements = Vec::new();
             
             for stmt in &function.body.statements {
-                new_statements.push(stmt.clone());
-                
                 // Index accesses already emit BoundsCheck in generate_expr (Index arm).
                 // This pass would add checks for accesses that slipped through,
                 // or refine existing checks with proof annotations from the bounds checker.
                 if let MirOp::Move { from, .. } = &stmt.op {
                     if let MirLocation::Index { base, index } = from {
-                        new_statements.push(MirStmt {
-                            op: MirOp::BoundsCheck {
-                                index: *index.clone(),
-                                bound: *base.clone(),
-                                proven: false,
-                            },
-                            span: Span::new(0, 0, 0, 0),
-                            region: None,
-                        });
+                        let length = MirLocation::Temp(function.temp_count);
+                        function.temp_count += 1;
+                        for op in [
+                            MirOp::LoadLength { base: *base.clone(), dest: length.clone() },
+                            MirOp::BoundsCheck { index: *index.clone(), bound: length, proven: false },
+                        ] {
+                            new_statements.push(MirStmt {
+                                op,
+                                span: Span::new(0, 0, 0, 0),
+                                region: None,
+                            });
+                        }
                     }
                 }
+                new_statements.push(stmt.clone());
             }
             
             function.body.statements = new_statements;
@@ -1340,16 +1429,18 @@ impl MirGenerator {
         Ok(())
     }
 
-    /// Get variable slot for a variable name (simplified implementation)
-    fn get_variable_slot(&self, name: &str) -> usize {
-        // In a real implementation, this would use a symbol table
-        // For now, use a simple hash-based approach
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-        
-        let mut hasher = DefaultHasher::new();
-        name.hash(&mut hasher);
-        (hasher.finish() % 100) as usize
+    /// Bind the names in an enum variant pattern. Variant payloads have no
+    /// storage yet, so reading one of these names is an error.
+    fn bind_variant_field(&mut self, pattern: &HirPattern) {
+        match pattern {
+            HirPattern::Ident(name) => self.bind(name, None),
+            HirPattern::EnumVariant { fields, .. } => {
+                for field in fields {
+                    self.bind_variant_field(field);
+                }
+            }
+            HirPattern::Literal(_) | HirPattern::Wildcard => {}
+        }
     }
 }
 
