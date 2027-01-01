@@ -76,8 +76,8 @@ fn test_codegen_match() {
                             value: Some(HirExpr::Match {
                                 expr: Box::new(HirExpr::Literal(HirLiteral::Bool(true), None)),
                                 arms: vec![
-                                    (HirPattern::Literal(HirLiteral::Bool(true)), HirExpr::Literal(HirLiteral::Int(10), None)),
-                                    (HirPattern::Wildcard, HirExpr::Literal(HirLiteral::Int(0), None)),
+                                    HirMatchArm { pattern: HirPattern::Literal(HirLiteral::Bool(true)), guard: None, body: HirExpr::Literal(HirLiteral::Int(10), None) },
+                                    HirMatchArm { pattern: HirPattern::Wildcard, guard: None, body: HirExpr::Literal(HirLiteral::Int(0), None) },
                                 ],
                                 span: None,
                             }),

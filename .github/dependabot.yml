@@ -1,41 +1,30 @@
+# The workflows pin each Action to a full commit SHA with its version in a comment; Dependabot updates both together.
+# Each ecosystem gets one weekly PR. The Cranelift crates only work at the same version, so they have to move together.
 version: 2
 updates:
-  # Enable version updates for Cargo
-  - package-ecosystem: "cargo"
-    directory: "/"
+  - package-ecosystem: github-actions
+    directory: /
     schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "09:00"
-    open-pull-requests-limit: 5
+      interval: weekly
+    groups:
+      github-actions:
+        patterns:
+          - "*"
     commit-message:
-      prefix: "deps"
-      include: "scope"
-    labels:
-      - "dependencies"
-      - "rust"
-    ignore:
-      # Ignore major version updates for critical dependencies
-      - dependency-name: "cranelift-*"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: "wasmparser"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: "wasm-encoder"
-        update-types: ["version-update:semver-major"]
-      - dependency-name: "wasmtime*"
-        update-types: ["version-update:semver-major"]
-
-  # Enable version updates for GitHub Actions
-  - package-ecosystem: "github-actions"
-    directory: "/"
+      prefix: ci
+  - package-ecosystem: cargo
+    directory: /
     schedule:
-      interval: "weekly"
-      day: "monday"
-      time: "09:00"
-    open-pull-requests-limit: 3
+      interval: weekly
+    groups:
+      cranelift:
+        patterns:
+          - "cranelift*"
+      cargo:
+        patterns:
+          - "*"
+        update-types:
+          - minor
+          - patch
     commit-message:
-      prefix: "ci"
-      include: "scope"
-    labels:
-      - "dependencies"
-      - "github-actions"
+      prefix: deps

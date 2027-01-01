@@ -1,39 +1,20 @@
 [package]
 name = "once-tests"
-version = "0.1.0"
+version.workspace = true
+publish = false
 edition = "2021"
 
 [workspace]
-members = [
-    "crates/once-lex",
-    "crates/once-parse",
-    "crates/once-hir",
-    "crates/once-ty",
-    "crates/once-linear",
-    "crates/once-rinf",
-    "crates/once-mir",
-    "crates/once-codegen",
-    "crates/once-runtime",
-    "crates/once-std",
-    "crates/once-build",
-    "crates/once-lsp",
-    "crates/once-cli",
-    "crates/once-bounds",
-    "crates/once-actors",
-    "crates/once-onceo",
-    "crates/once-linker",
-    "crates/once-wasm",
-    "crates/once-lockfile",
-    "crates/once-explain",
-    "crates/once-opt",
-]
+members = ["crates/*"]
+# Without this, cargo build and cargo run at the root would leave out the once command.
+default-members = [".", "crates/*"]
 
 [workspace.package]
 version = "0.1.0"
 edition = "2021"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/once-lang/once"
-description = "Once: A simple-to-learn systems language with region-based memory management"
+repository = "https://github.com/kdsmith18542/once"
+description = "Once, a systems programming language with inferred regions, linear types and tracked effects"
 
 [workspace.dependencies]
 # Core dependencies
@@ -76,3 +57,9 @@ once-codegen = { path = "crates/once-codegen" }
 once-std = { path = "crates/once-std" }
 once-runtime = { path = "crates/once-runtime" }
 once-build = { path = "crates/once-build" }
+
+# These have time limits of a millisecond, so cargo test skips them unless it is asked for them by name.
+# CI runs them in a release build with nothing else running.
+[[test]]
+name = "benchmark_tests"
+test = false
