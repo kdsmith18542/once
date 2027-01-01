@@ -215,7 +215,7 @@ impl OnceLsp {
                 if let Ok(()) = type_checker.check(hir) {
                     let mut parts = Vec::new();
                     for (name, scheme) in &type_checker.env.bindings {
-                        if !matches!(name.as_str(), "Unit" | "Int" | "Bool" | "Float" | "Str" | "print" | "spawn") {
+                        if !matches!(name.as_str(), "Unit" | "Int" | "Bool" | "Float" | "Str" | "print" | "show" | "spawn") {
                             parts.push(format!("{}: {}", name, scheme.ty));
                         }
                     }

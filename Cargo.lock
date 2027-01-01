@@ -1366,7 +1366,6 @@ dependencies = [
  "once-parse",
  "once-rinf",
  "once-runtime",
- "once-std",
  "once-ty",
  "serde_json",
  "thiserror",

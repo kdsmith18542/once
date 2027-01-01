@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use cranelift_codegen::ir::{self, types, AbiParam, Signature, Value};
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::isa::CallConv;
-use cranelift_codegen::settings;
+use cranelift_codegen::settings::{self, Configurable};
 use cranelift_codegen::Context;
 use cranelift_codegen::ir::InstBuilder;
 use cranelift_module::{default_libcall_names, Module, Linkage, FuncId, DataId, DataDescription};
@@ -22,6 +22,12 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 /// Size in bytes of the header before an array's first element. The header
 /// holds two words, and the second is the length read by `once_runtime_load_length`.
 const ARRAY_HEADER_SIZE: i32 = 16;
+
+/// What an executable can import: the library that `once` links to each program, which is in
+/// `once-cli/program-runtime`, and the C library.
+const PROGRAM_RUNTIME: &[&str] = &[
+    "print", "once_show_int", "once_show_float", "once_show_bool", "once_runtime_load_length", "malloc", "free",
+];
 
 /// Code generation errors for the real Cranelift backend.
 #[derive(Error, Debug, Clone)]
@@ -40,6 +46,9 @@ pub enum RealCodegenError {
     
     #[error("Unsupported MIR operation: {0}")]
     UnsupportedOp(String),
+
+    #[error("{0}")]
+    InvalidProgram(String),
 }
 
 /// Real Cranelift code generator.
@@ -50,19 +59,46 @@ pub struct RealCraneliftCodegen {
     func_map: HashMap<String, FuncId>,
     /// Mapping from string literals to data object ids.
     string_data: HashMap<String, DataId>,
+    /// Calling convention of the platform's C compiler.
+    call_conv: CallConv,
+    /// Whether the object is a whole program for `once` to link, rather than one for other code to link to.
+    executable: bool,
 }
 
 impl RealCraneliftCodegen {
-    /// Create a new real Cranelift code generator.
+    /// Create a code generator for an object file that other code links to. It exports every
+    /// function under its own name.
     pub fn new() -> Result<Self, RealCodegenError> {
+        Self::with_output(false)
+    }
+
+    /// Create a code generator for a whole program. Only `main` is exported, so a function may
+    /// have the same name as one in the C library.
+    pub fn for_executable() -> Result<Self, RealCodegenError> {
+        Self::with_output(true)
+    }
+
+    fn with_output(executable: bool) -> Result<Self, RealCodegenError> {
         // Build target ISA (native)
         let isa_builder = native_builder()
             .map_err(|e| RealCodegenError::IsaCreationFailed(e.to_string()))?;
-        let flag_builder = settings::builder();
+        let mut flag_builder = settings::builder();
+        // COFF has no global offset table, and the Windows linker relocates absolute addresses itself
+        let is_pic = if cfg!(windows) { "false" } else { "true" };
+        for (name, value) in [
+            ("is_pic", is_pic),
+            // Touch each page of a large stack frame, so that Windows can grow the stack
+            ("enable_probestack", "true"),
+            ("probestack_strategy", "inline"),
+        ] {
+            flag_builder.set(name, value)
+                .map_err(|e| RealCodegenError::IsaCreationFailed(e.to_string()))?;
+        }
         let flags = settings::Flags::new(flag_builder);
         let isa = isa_builder
             .finish(flags)
             .map_err(|e| RealCodegenError::IsaCreationFailed(e.to_string()))?;
+        let call_conv = isa.default_call_conv();
         // Build ObjectModule
         let builder = ObjectBuilder::new(
             isa,
@@ -75,6 +111,8 @@ impl RealCraneliftCodegen {
             module: Some(module),
             func_map: HashMap::new(),
             string_data: HashMap::new(),
+            call_conv,
+            executable,
         })
     }
 
@@ -84,147 +122,21 @@ impl RealCraneliftCodegen {
             return Err(RealCodegenError::NoFunctions);
         }
 
-        // Precompute signatures for all functions (no borrow conflict)
-        let signatures: Vec<_> = mir.functions
-            .iter()
-            .map(|mir_fn| self.make_signature(&mir_fn.params, &mir_fn.return_type))
-            .collect();
+        let entry = self.entry_point(mir)?;
 
-        // Declare all functions first.
-        let mut declared = Vec::new();
-        {
-            let module = self.module.as_mut().ok_or_else(|| 
-                RealCodegenError::ModuleError("Module not initialized".to_string()))?;
-            
-            // Declare program functions
-            for (mir_fn, sig) in mir.functions.iter().zip(signatures.iter()) {
-                let func_id = module
-                    .declare_function(&mir_fn.name, Linkage::Export, sig)
-                    .map_err(|e| RealCodegenError::ModuleError(e.to_string()))?;
-                declared.push((mir_fn.name.clone(), func_id));
-            }
-            
-            // Declare external functions that might be referenced (e.g., print)
-            // These will be resolved at link time
-            for ext_fn in &["print", "println", "file_open", "file_read", "file_write", "file_close"] {
-                let mut sig = Signature::new(CallConv::SystemV);
-                // Print takes a single i64 (string pointer) and returns i64
-                sig.params.push(AbiParam::new(types::I64));
-                sig.returns.push(AbiParam::new(types::I64));
-                if let Ok(func_id) = module.declare_function(ext_fn, Linkage::Import, &sig) {
-                    declared.push((ext_fn.to_string(), func_id));
-                }
-            }
-
-            // Declare malloc: size_t -> void*
-            {
-                let mut sig = Signature::new(CallConv::SystemV);
-                sig.params.push(AbiParam::new(types::I64));
-                sig.returns.push(AbiParam::new(types::I64));
-                if let Ok(func_id) = module.declare_function("malloc", Linkage::Import, &sig) {
-                    declared.push(("malloc".to_string(), func_id));
-                }
-            }
-
-            // Declare free: void* -> void
-            {
-                let mut sig = Signature::new(CallConv::SystemV);
-                sig.params.push(AbiParam::new(types::I64));
-                if let Ok(func_id) = module.declare_function("free", Linkage::Import, &sig) {
-                    declared.push(("free".to_string(), func_id));
-                }
-            }
-
-            // Declare runtime concurrency functions (resolved at link time)
-            // once_runtime_spawn(func_ptr: i64, args_ptr: i64) -> task_handle: i64
-            {
-                let mut sig = Signature::new(CallConv::SystemV);
-                sig.params.push(AbiParam::new(types::I64));
-                sig.params.push(AbiParam::new(types::I64));
-                sig.returns.push(AbiParam::new(types::I64));
-                if let Ok(func_id) = module.declare_function("once_runtime_spawn", Linkage::Import, &sig) {
-                    declared.push(("once_runtime_spawn".to_string(), func_id));
-                }
-            }
-            // once_runtime_send(channel_id: i64, value: i64) -> status: i64
-            {
-                let mut sig = Signature::new(CallConv::SystemV);
-                sig.params.push(AbiParam::new(types::I64));
-                sig.params.push(AbiParam::new(types::I64));
-                sig.returns.push(AbiParam::new(types::I64));
-                if let Ok(func_id) = module.declare_function("once_runtime_send", Linkage::Import, &sig) {
-                    declared.push(("once_runtime_send".to_string(), func_id));
-                }
-            }
-            // once_runtime_recv(channel_id: i64) -> value: i64
-            {
-                let mut sig = Signature::new(CallConv::SystemV);
-                sig.params.push(AbiParam::new(types::I64));
-                sig.returns.push(AbiParam::new(types::I64));
-                if let Ok(func_id) = module.declare_function("once_runtime_recv", Linkage::Import, &sig) {
-                    declared.push(("once_runtime_recv".to_string(), func_id));
-                }
-            }
-            // once_runtime_await(task_handle: i64) -> result: i64
-            {
-                let mut sig = Signature::new(CallConv::SystemV);
-                sig.params.push(AbiParam::new(types::I64));
-                sig.returns.push(AbiParam::new(types::I64));
-                if let Ok(func_id) = module.declare_function("once_runtime_await", Linkage::Import, &sig) {
-                    declared.push(("once_runtime_await".to_string(), func_id));
-                }
-            }
-            // once_runtime_create_group() -> group_id: i64
-            {
-                let mut sig = Signature::new(CallConv::SystemV);
-                sig.returns.push(AbiParam::new(types::I64));
-                if let Ok(func_id) = module.declare_function("once_runtime_create_group", Linkage::Import, &sig) {
-                    declared.push(("once_runtime_create_group".to_string(), func_id));
-                }
-            }
-            // once_runtime_spawn_in_group(group_id: i64, func_ptr: i64, args_ptr: i64) -> task_handle: i64
-            {
-                let mut sig = Signature::new(CallConv::SystemV);
-                sig.params.push(AbiParam::new(types::I64));
-                sig.params.push(AbiParam::new(types::I64));
-                sig.params.push(AbiParam::new(types::I64));
-                sig.returns.push(AbiParam::new(types::I64));
-                if let Ok(func_id) = module.declare_function("once_runtime_spawn_in_group", Linkage::Import, &sig) {
-                    declared.push(("once_runtime_spawn_in_group".to_string(), func_id));
-                }
-            }
-            // once_runtime_await_group(group_id: i64) -> status: i64
-            {
-                let mut sig = Signature::new(CallConv::SystemV);
-                sig.params.push(AbiParam::new(types::I64));
-                sig.returns.push(AbiParam::new(types::I64));
-                if let Ok(func_id) = module.declare_function("once_runtime_await_group", Linkage::Import, &sig) {
-                    declared.push(("once_runtime_await_group".to_string(), func_id));
-                }
-            }
-            // once_runtime_capture_error_context(result_val: i64) -> i64
-            {
-                let mut sig = Signature::new(CallConv::SystemV);
-                sig.params.push(AbiParam::new(types::I64));
-                sig.returns.push(AbiParam::new(types::I64));
-                if let Ok(func_id) = module.declare_function("once_runtime_capture_error_context", Linkage::Import, &sig) {
-                    declared.push(("once_runtime_capture_error_context".to_string(), func_id));
-                }
-            }
-            // once_runtime_load_length(collection: i64) -> length: i64
-            {
-                let mut sig = Signature::new(CallConv::SystemV);
-                sig.params.push(AbiParam::new(types::I64));
-                sig.returns.push(AbiParam::new(types::I64));
-                if let Ok(func_id) = module.declare_function("once_runtime_load_length", Linkage::Import, &sig) {
-                    declared.push(("once_runtime_load_length".to_string(), func_id));
-                }
-            }
-        } // module borrow ends
-
-        // Populate func_map
-        for (name, func_id) in declared {
-            self.func_map.insert(name, func_id);
+        for mir_fn in &mir.functions {
+            let signature = self.make_signature(&mir_fn.params, &mir_fn.return_type);
+            // The prefix keeps the name apart from the exported symbols
+            let is_entry = entry.is_some_and(|entry| std::ptr::eq(entry, mir_fn));
+            let (symbol, linkage) = if self.executable || is_entry {
+                (format!("once.{}", mir_fn.name), Linkage::Local)
+            } else {
+                (mir_fn.name.clone(), Linkage::Export)
+            };
+            let func_id = self.module()?
+                .declare_function(&symbol, linkage, &signature)
+                .map_err(|e| RealCodegenError::ModuleError(e.to_string()))?;
+            self.func_map.insert(mir_fn.name.clone(), func_id);
         }
 
         // Pre-declare string literal data
@@ -267,6 +179,9 @@ impl RealCraneliftCodegen {
                 .ok_or_else(|| RealCodegenError::ModuleError(format!("Function {} not declared", mir_fn.name)))?;
             self.define_function(mir_fn, *func_id, &signatures)?;
         }
+        if let Some(entry) = entry {
+            self.define_entry_point(entry)?;
+        }
 
         // Take module to finish
         let module = self.module.take().ok_or_else(|| 
@@ -280,7 +195,85 @@ impl RealCraneliftCodegen {
         Ok(object_bytes)
     }
 
-     /// Define a single function in the module.
+    fn module(&mut self) -> Result<&mut ObjectModule, RealCodegenError> {
+        self.module.as_mut().ok_or_else(|| RealCodegenError::ModuleError("Module not available".to_string()))
+    }
+
+    /// The function a program starts with. An object file for other code to link to may have none.
+    fn entry_point<'a>(&self, mir: &'a MirProgram) -> Result<Option<&'a MirFunction>, RealCodegenError> {
+        let main = mir.functions.iter().find(|f| f.name == "main");
+        let problem = match main {
+            Some(f) if f.params.is_empty() && matches!(f.return_type, HirType::Unit | HirType::Int) => {
+                return Ok(main);
+            }
+            _ if !self.executable => return Ok(None),
+            Some(_) => "`main` must take no parameters and return Unit or Int",
+            None => "the program has no `main` function",
+        };
+        Err(RealCodegenError::InvalidProgram(problem.to_string()))
+    }
+
+    /// Define the C `main`. The exit code is the value of the Once `main`, or 0 when that returns Unit.
+    fn define_entry_point(&mut self, entry: &MirFunction) -> Result<(), RealCodegenError> {
+        let mut signature = Signature::new(self.call_conv);
+        signature.returns.push(AbiParam::new(types::I32));
+        let entry_id = *self.func_map.get(&entry.name).ok_or_else(||
+            RealCodegenError::ModuleError("main not declared".to_string()))?;
+
+        let mut ctx = Context::new();
+        ctx.func.signature = signature.clone();
+        let mut builder_ctx = FunctionBuilderContext::new();
+        let mut builder = FunctionBuilder::new(&mut ctx.func, &mut builder_ctx);
+        let block = builder.create_block();
+        builder.switch_to_block(block);
+        let module = self.module()?;
+        let entry_ref = module.declare_func_in_func(entry_id, builder.func);
+        let call = builder.ins().call(entry_ref, &[]);
+        let code = match builder.inst_results(call).first() {
+            Some(value) => {
+                let value = *value;
+                builder.ins().ireduce(types::I32, value)
+            }
+            None => builder.ins().iconst(types::I32, 0),
+        };
+        builder.ins().return_(&[code]);
+        builder.seal_all_blocks();
+        builder.finalize();
+
+        module.declare_function("main", Linkage::Export, &signature)
+            .and_then(|main_id| module.define_function(main_id, &mut ctx))
+            .map_err(|e| RealCodegenError::ModuleError(e.to_string()))
+    }
+
+    /// Import a function that the program doesn't define, for use in the function being built.
+    fn import(&mut self, builder: &mut FunctionBuilder, name: &str) -> Result<ir::FuncRef, RealCodegenError> {
+        let (params, returns): (&[ir::Type], &[ir::Type]) = match name {
+            "once_show_float" => (&[types::F64], &[types::I64]),
+            "print" | "println" | "file_open" | "file_read" | "file_write" | "file_close"
+            | "malloc" | "once_show_int" | "once_show_bool" | "once_runtime_load_length"
+            | "once_runtime_recv" | "once_runtime_await" | "once_runtime_await_group"
+            | "once_runtime_capture_error_context" => (&[types::I64], &[types::I64]),
+            "free" => (&[types::I64], &[]),
+            "once_runtime_create_group" => (&[], &[types::I64]),
+            "once_runtime_send" | "once_runtime_spawn" => (&[types::I64; 2], &[types::I64]),
+            "once_runtime_spawn_in_group" => (&[types::I64; 3], &[types::I64]),
+            _ => return Err(RealCodegenError::UnsupportedOp(format!("Unknown function: {}", name))),
+        };
+        if self.executable && !PROGRAM_RUNTIME.contains(&name) {
+            return Err(RealCodegenError::InvalidProgram(format!(
+                "compiled programs can't use tasks, channels or `try` yet (this one needs `{name}`)"
+            )));
+        }
+        let mut signature = Signature::new(self.call_conv);
+        signature.params.extend(params.iter().copied().map(AbiParam::new));
+        signature.returns.extend(returns.iter().copied().map(AbiParam::new));
+        let module = self.module()?;
+        let func_id = module.declare_function(name, Linkage::Import, &signature)
+            .map_err(|e| RealCodegenError::ModuleError(e.to_string()))?;
+        Ok(module.declare_func_in_func(func_id, builder.func))
+    }
+
+    /// Define a single function in the module.
     fn define_function(&mut self, mir_fn: &MirFunction, func_id: FuncId, signatures: &Signatures) -> Result<(), RealCodegenError> {
         let value_types = infer_value_types(mir_fn, signatures)
             .map_err(RealCodegenError::FunctionCompilationFailed)?;
@@ -411,7 +404,7 @@ impl RealCraneliftCodegen {
 
     /// Create a Cranelift signature from MIR parameter and return types.
     fn make_signature(&self, params: &[(String, HirType)], return_type: &HirType) -> Signature {
-        let mut sig = Signature::new(CallConv::SystemV);
+        let mut sig = Signature::new(self.call_conv);
         for (_, ty) in params {
             let clif_ty = self.convert_type(ty);
             sig.params.push(AbiParam::new(clif_ty));
@@ -588,26 +581,16 @@ impl RealCraneliftCodegen {
                     RealCodegenError::UnsupportedOp(format!("Drop of uninitialized variable: {:?}", location))
                 })?;
                 let ptr = builder.use_var(loc_var);
-                let free_id = self.func_map.get("free").ok_or_else(|| {
-                    RealCodegenError::UnsupportedOp("free not declared".to_string())
-                })?;
-                let module = self.module.as_mut().ok_or_else(||
-                    RealCodegenError::ModuleError("Module not available".to_string()))?;
-                let func_ref = module.declare_func_in_func(*free_id, &mut builder.func);
+                let func_ref = self.import(builder, "free")?;
                 builder.ins().call(func_ref, &[ptr]);
                 Ok(())
             }
             MirOp::FreeRegion { region } => {
                 // Iterate over all allocations in this region and free them
                 if let Some(allocations) = region_allocations.get(region) {
-                    let free_id = self.func_map.get("free").ok_or_else(|| {
-                        RealCodegenError::UnsupportedOp("free not declared".to_string())
-                    })?;
-                    let module = self.module.as_mut().ok_or_else(||
-                        RealCodegenError::ModuleError("Module not available".to_string()))?;
+                    let func_ref = self.import(builder, "free")?;
                     for alloc_var in allocations.clone() {
                         let ptr = builder.use_var(alloc_var);
-                        let func_ref = module.declare_func_in_func(*free_id, &mut builder.func);
                         builder.ins().call(func_ref, &[ptr]);
                     }
                 }
@@ -615,12 +598,7 @@ impl RealCraneliftCodegen {
             }
             MirOp::Allocate { region, size, dest } => {
                 let size_val = builder.ins().iconst(types::I64, *size as i64);
-                let malloc_id = self.func_map.get("malloc").ok_or_else(|| {
-                    RealCodegenError::UnsupportedOp("malloc not declared".to_string())
-                })?;
-                let module = self.module.as_mut().ok_or_else(||
-                    RealCodegenError::ModuleError("Module not available".to_string()))?;
-                let func_ref = module.declare_func_in_func(*malloc_id, &mut builder.func);
+                let func_ref = self.import(builder, "malloc")?;
                 let call_inst = builder.ins().call(func_ref, &[size_val]);
                 let ptr = builder.func.dfg.first_result(call_inst);
                 let var = get_or_create_var(var_map, next_var_idx, dest);
@@ -665,12 +643,7 @@ impl RealCraneliftCodegen {
                     RealCodegenError::UnsupportedOp(format!("ChannelSend value variable not found: {:?}", value))
                 })?;
                 let value_val = builder.use_var(value_var);
-                let send_id = self.func_map.get("once_runtime_send").ok_or_else(|| {
-                    RealCodegenError::UnsupportedOp("once_runtime_send not declared".to_string())
-                })?;
-                let module = self.module.as_mut().ok_or_else(||
-                    RealCodegenError::ModuleError("Module not available".to_string()))?;
-                let func_ref = module.declare_func_in_func(*send_id, &mut builder.func);
+                let func_ref = self.import(builder, "once_runtime_send")?;
                 builder.ins().call(func_ref, &[channel_val, value_val]);
                 Ok(())
             }
@@ -679,12 +652,7 @@ impl RealCraneliftCodegen {
                     RealCodegenError::UnsupportedOp(format!("ChannelRecv channel variable not found: {:?}", channel))
                 })?;
                 let channel_val = builder.use_var(channel_var);
-                let recv_id = self.func_map.get("once_runtime_recv").ok_or_else(|| {
-                    RealCodegenError::UnsupportedOp("once_runtime_recv not declared".to_string())
-                })?;
-                let module = self.module.as_mut().ok_or_else(||
-                    RealCodegenError::ModuleError("Module not available".to_string()))?;
-                let func_ref = module.declare_func_in_func(*recv_id, &mut builder.func);
+                let func_ref = self.import(builder, "once_runtime_recv")?;
                 let call_inst = builder.ins().call(func_ref, &[channel_val]);
                 let recv_val = builder.func.dfg.first_result(call_inst);
                 let var = get_or_create_var(var_map, next_var_idx, result);
@@ -712,12 +680,7 @@ impl RealCraneliftCodegen {
                 }
                 // For simplicity, pass the first arg (or 0 if none)
                 let arg_ptr = arg_values.first().copied().unwrap_or_else(|| builder.ins().iconst(types::I64, 0));
-                let spawn_id = self.func_map.get("once_runtime_spawn").ok_or_else(|| {
-                    RealCodegenError::UnsupportedOp("once_runtime_spawn not declared".to_string())
-                })?;
-                let module = self.module.as_mut().ok_or_else(||
-                    RealCodegenError::ModuleError("Module not available".to_string()))?;
-                let func_ref = module.declare_func_in_func(*spawn_id, &mut builder.func);
+                let func_ref = self.import(builder, "once_runtime_spawn")?;
                 let call_inst = builder.ins().call(func_ref, &[func_ptr, arg_ptr]);
                 let task_handle = builder.func.dfg.first_result(call_inst);
                 let var = get_or_create_var(var_map, next_var_idx, result);
@@ -730,12 +693,7 @@ impl RealCraneliftCodegen {
                     RealCodegenError::UnsupportedOp(format!("AwaitTask task variable not found: {:?}", task))
                 })?;
                 let task_val = builder.use_var(task_var);
-                let await_id = self.func_map.get("once_runtime_await").ok_or_else(|| {
-                    RealCodegenError::UnsupportedOp("once_runtime_await not declared".to_string())
-                })?;
-                let module = self.module.as_mut().ok_or_else(||
-                    RealCodegenError::ModuleError("Module not available".to_string()))?;
-                let func_ref = module.declare_func_in_func(*await_id, &mut builder.func);
+                let func_ref = self.import(builder, "once_runtime_await")?;
                 let call_inst = builder.ins().call(func_ref, &[task_val]);
                 let await_result = builder.func.dfg.first_result(call_inst);
                 let var = get_or_create_var(var_map, next_var_idx, result);
@@ -744,12 +702,7 @@ impl RealCraneliftCodegen {
                 Ok(())
             }
             MirOp::CreateGroup { result } => {
-                let group_id = self.func_map.get("once_runtime_create_group").ok_or_else(|| {
-                    RealCodegenError::UnsupportedOp("once_runtime_create_group not declared".to_string())
-                })?;
-                let module = self.module.as_mut().ok_or_else(||
-                    RealCodegenError::ModuleError("Module not available".to_string()))?;
-                let func_ref = module.declare_func_in_func(*group_id, &mut builder.func);
+                let func_ref = self.import(builder, "once_runtime_create_group")?;
                 let call_inst = builder.ins().call(func_ref, &[]);
                 let group_val = builder.func.dfg.first_result(call_inst);
                 let var = get_or_create_var(var_map, next_var_idx, result);
@@ -764,12 +717,7 @@ impl RealCraneliftCodegen {
                 let group_val = builder.use_var(group_var);
                 let func_ptr = builder.ins().iconst(types::I64, 0); // simplified placeholder
                 let arg_ptr = builder.ins().iconst(types::I64, 0); // simplified placeholder
-                let spawn_id = self.func_map.get("once_runtime_spawn_in_group").ok_or_else(|| {
-                    RealCodegenError::UnsupportedOp("once_runtime_spawn_in_group not declared".to_string())
-                })?;
-                let module = self.module.as_mut().ok_or_else(||
-                    RealCodegenError::ModuleError("Module not available".to_string()))?;
-                let func_ref = module.declare_func_in_func(*spawn_id, &mut builder.func);
+                let func_ref = self.import(builder, "once_runtime_spawn_in_group")?;
                 let call_inst = builder.ins().call(func_ref, &[group_val, func_ptr, arg_ptr]);
                 let task_val = builder.func.dfg.first_result(call_inst);
                 let var = get_or_create_var(var_map, next_var_idx, result);
@@ -784,12 +732,7 @@ impl RealCraneliftCodegen {
                     RealCodegenError::UnsupportedOp("AwaitGroup group var not found".to_string())
                 })?;
                 let group_val = builder.use_var(group_var);
-                let await_id = self.func_map.get("once_runtime_await_group").ok_or_else(|| {
-                    RealCodegenError::UnsupportedOp("once_runtime_await_group not declared".to_string())
-                })?;
-                let module = self.module.as_mut().ok_or_else(||
-                    RealCodegenError::ModuleError("Module not available".to_string()))?;
-                let func_ref = module.declare_func_in_func(*await_id, &mut builder.func);
+                let func_ref = self.import(builder, "once_runtime_await_group")?;
                 let call_inst = builder.ins().call(func_ref, &[group_val]);
                 let await_result = builder.func.dfg.first_result(call_inst);
                 let var = get_or_create_var(var_map, next_var_idx, result);
@@ -798,17 +741,6 @@ impl RealCraneliftCodegen {
                 Ok(())
             }
             MirOp::Call { function, args, result } => {
-                // Look up the function reference in func_map
-                let func_id = self.func_map.get(function)
-                    .ok_or_else(|| RealCodegenError::UnsupportedOp(format!("Unknown function: {}", function)))?;
-                
-                // Get the module to import the function
-                let module = self.module.as_mut().ok_or_else(|| 
-                    RealCodegenError::ModuleError("Module not available".to_string()))?;
-                
-                // Import the external function into this function's context
-                let func_ref = module.declare_func_in_func(*func_id, &mut builder.func);
-                
                 // Build argument values
                 let mut arg_values = Vec::new();
                 for arg_loc in args {
@@ -818,7 +750,31 @@ impl RealCraneliftCodegen {
                     let val = builder.use_var(arg_var);
                     arg_values.push(val);
                 }
-                
+
+                let func_ref = if let Some(func_id) = self.func_map.get(function).copied() {
+                    self.module()?.declare_func_in_func(func_id, builder.func)
+                } else if function == "show" {
+                    let arg_type = args.first().map(value_type).unwrap_or(&HirType::Hole);
+                    let name = match arg_type {
+                        HirType::Int => "once_show_int",
+                        HirType::Float => "once_show_float",
+                        HirType::Bool => "once_show_bool",
+                        HirType::Str => {
+                            let var = get_or_create_var(var_map, next_var_idx, result);
+                            declare_var(builder, declared_vars, var, result);
+                            builder.def_var(var, arg_values[0]);
+                            return Ok(());
+                        }
+                        _ => return Err(RealCodegenError::InvalidProgram(
+                            "`show` needs a value that is known to be Int, Float, Bool or Str; \
+                             a parameter needs a type annotation".to_string()
+                        )),
+                    };
+                    self.import(builder, name)?
+                } else {
+                    self.import(builder, function)?
+                };
+
                 let call_inst = builder.ins().call(func_ref, &arg_values);
                 let result_val = match builder.inst_results(call_inst).first() {
                     Some(value) => *value,
@@ -870,12 +826,7 @@ impl RealCraneliftCodegen {
                     RealCodegenError::UnsupportedOp("TryBlock result var not found".to_string())
                 })?;
                 let result_val = builder.use_var(result_var);
-                let capture_id = self.func_map.get("once_runtime_capture_error_context").ok_or_else(|| {
-                    RealCodegenError::UnsupportedOp("once_runtime_capture_error_context not declared".to_string())
-                })?;
-                let module = self.module.as_mut().ok_or_else(||
-                    RealCodegenError::ModuleError("Module not available".to_string()))?;
-                let func_ref = module.declare_func_in_func(*capture_id, &mut builder.func);
+                let func_ref = self.import(builder, "once_runtime_capture_error_context")?;
                 let _call_inst = builder.ins().call(func_ref, &[result_val]);
                 Ok(())
             }
@@ -884,12 +835,7 @@ impl RealCraneliftCodegen {
                     RealCodegenError::UnsupportedOp("LoadLength base var not found".to_string())
                 })?;
                 let base_val = builder.use_var(base_var);
-                let load_id = self.func_map.get("once_runtime_load_length").ok_or_else(|| {
-                    RealCodegenError::UnsupportedOp("once_runtime_load_length not declared".to_string())
-                })?;
-                let module = self.module.as_mut().ok_or_else(||
-                    RealCodegenError::ModuleError("Module not available".to_string()))?;
-                let func_ref = module.declare_func_in_func(*load_id, &mut builder.func);
+                let func_ref = self.import(builder, "once_runtime_load_length")?;
                 let call_inst = builder.ins().call(func_ref, &[base_val]);
                 let result_val = builder.func.dfg.first_result(call_inst);
                 let dest_var = get_or_create_var(var_map, next_var_idx, dest);

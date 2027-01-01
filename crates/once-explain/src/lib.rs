@@ -202,7 +202,7 @@ impl Explainer {
         // Fallback: look for any user-defined type in the environment
         let env = &self.type_checker.env;
         for (name, scheme) in &env.bindings {
-            if !matches!(name.as_str(), "Unit" | "Int" | "Bool" | "Float" | "Str" | "print" | "spawn") {
+            if !matches!(name.as_str(), "Unit" | "Int" | "Bool" | "Float" | "Str" | "print" | "show" | "spawn") {
                 return Ok(scheme.ty.clone());
             }
         }

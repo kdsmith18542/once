@@ -684,7 +684,7 @@ impl TypeChecker {
 
         // Generalize top-level let bindings
         let top_level_names: Vec<String> = self.env.bindings.keys()
-            .filter(|k| !matches!(k.as_str(), "Unit" | "Int" | "Bool" | "Float" | "Str" | "print"))
+            .filter(|k| !matches!(k.as_str(), "Unit" | "Int" | "Bool" | "Float" | "Str" | "print" | "show"))
             .cloned()
             .collect();
         for name in top_level_names {
@@ -742,9 +742,22 @@ impl TypeChecker {
             },
             constraints: vec![],
         });
+        let shown = self.env.fresh_var();
+        self.env.bindings.insert("show".to_string(), TypeScheme {
+            vars: vec![shown.clone()],
+            ty: Type::Function {
+                params: vec![Type::Var(shown.clone())],
+                return_type: Box::new(Type::Str),
+            },
+            constraints: vec![Constraint::Trait {
+                ty: Type::Var(shown),
+                trait_name: "Show".to_string(),
+                args: vec![],
+            }],
+        });
     }
 
-    fn add_builtin_types_to_env(&self, env: &mut TypeEnv) {
+    fn add_builtin_types_to_env(&mut self, env: &mut TypeEnv) {
         // Add basic types
         env.bindings.insert("Unit".to_string(), TypeScheme {
             vars: vec![],
@@ -784,6 +797,19 @@ impl TypeChecker {
                 return_type: Box::new(Type::Unit),
             },
             constraints: vec![],
+        });
+        let shown = self.env.fresh_var();
+        env.bindings.insert("show".to_string(), TypeScheme {
+            vars: vec![shown.clone()],
+            ty: Type::Function {
+                params: vec![Type::Var(shown.clone())],
+                return_type: Box::new(Type::Str),
+            },
+            constraints: vec![Constraint::Trait {
+                ty: Type::Var(shown),
+                trait_name: "Show".to_string(),
+                args: vec![],
+            }],
         });
 
         // Add spawn built-in
@@ -1589,7 +1615,9 @@ impl TypeChecker {
             if let Constraint::Trait { ty, trait_name, args: _ } = constraint {
                 // For now, if it's still a variable, we just ignore it (assuming it will be generalized)
                 // In a real compiler, we would check if any implementation exists.
-                if !matches!(ty, Type::Var(_)) {
+                let is_builtin = trait_name == "Show"
+                    && matches!(ty, Type::Int | Type::Float | Type::Bool | Type::Str);
+                if !is_builtin && !matches!(ty, Type::Var(_)) {
                     if self.resolve_trait(&trait_name, &ty).is_none() {
                         self.errors.push(TypeError::TraitBoundNotSatisfied {
                             type_name: format!("{}", ty),

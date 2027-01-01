@@ -6,11 +6,15 @@
 
 | Command | What it does |
 | --- | --- |
-| `once build --input FILE [--output FILE]` | compile to an object file, `main.o` by default |
-| `once build-project [--project DIR]` | build a project that has a `once.toml` |
-| `once run --input FILE` | compile, then print the program's strings |
+| `once build --input FILE [--output FILE]` | compile to an executable, or to an object file if the output's name ends in `.o` or `.obj` |
+| `once build-project [--project DIR]` | compile each `.onc` file of a project to an executable in `target` |
+| `once run --input FILE` | compile and run a program, and exit with its exit code |
 | `once test [--dir DIR] [--filter TEXT] [--deterministic]` | run the test functions in `tests/` or `DIR` |
-| `once new NAME` | create a project directory |
+| `once new NAME` | create a project directory with a program that runs |
+
+`once build` names the executable after the input file and writes it to the current directory. An object file has no `print`, `show` or array length function; the code that links to it provides `print`, `once_show_int`, `once_show_float`, `once_show_bool` and `once_runtime_load_length`.
+
+`build`, `build-project` and `run` need the system's linker to make an executable. On Linux and macOS that is `cc`. On Windows it is the linker of the Visual Studio Build Tools, which `once` finds without a developer prompt.
 
 ## Compiler stages
 

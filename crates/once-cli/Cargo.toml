@@ -20,7 +20,6 @@ once-explain = { path = "../once-explain" }
 once-mir = { path = "../once-mir" }
 once-codegen = { path = "../once-codegen" }
 once-runtime = { path = "../once-runtime" }
-once-std = { path = "../once-std" }
 once-build = { path = "../once-build" }
 once-lsp = { path = "../once-lsp" }
 clap = { workspace = true }
