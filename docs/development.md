@@ -18,6 +18,8 @@ cargo build --workspace --locked
 cargo test --workspace --locked
 ```
 
+`tests/run_program_tests.rs` compiles, links and runs programs. It needs a C compiler and runs on Linux only.
+
 Test one crate with `cargo test -p once-parse`.
 
 The tests in `tests/benchmark_tests.rs` have time limits, so they run on their own, in a release build:

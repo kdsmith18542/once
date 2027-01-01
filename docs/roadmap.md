@@ -2,7 +2,7 @@
 
 In order. Each step needs tests that compile, run and check real programs.
 
-1. **Core programs.** Variables, parameters, function calls, comparisons, signed division, `break` and `continue`, floats and array bounds.
+1. **Core programs.** Assignment, signed division and remainder, `break` and `continue`, early `return`, floats, string concatenation and array literals.
 2. **Running programs.** A link step, and a small library with a working `print`.
 3. **Safe tools.** `once fmt` keeps comments and meaning, and `once fix` edits the right place. CI checks formatting and lints.
 4. **Sound checks.** Linearity across loops, aliases and methods. Effects that reach callers.
