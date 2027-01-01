@@ -279,6 +279,12 @@ impl MirVerifier {
             MirOp::TryBlock { result } => {
                 self.collect_read(result, read);
             }
+            MirOp::MakeArray { elements, dest } => {
+                for element in elements {
+                    self.collect_read(element, read);
+                }
+                self.collect_write(dest, written);
+            }
             MirOp::LoadLength { base, dest } => {
                 self.collect_read(base, read);
                 self.collect_write(dest, written);

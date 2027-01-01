@@ -631,6 +631,9 @@ impl CodeGenerator {
                     ty: Type::Int(IntWidth::I64),
                 });
             }
+            MirOp::MakeArray { .. } => {
+                return Err(vec![CodegenError::GenerationFailed("array literals need the Cranelift backend".to_string())]);
+            }
             MirOp::LoadLength { base, dest } => {
                 // Load the length of a collection object.
                 // The length is stored as a field in the collection header.

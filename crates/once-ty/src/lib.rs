@@ -82,6 +82,9 @@ pub enum TypeError {
 
     #[error("`{keyword}` outside of a loop")]
     OutsideLoop { keyword: &'static str, span: Option<SourceSpan> },
+
+    #[error("`{operator}` doesn't work on {ty} values")]
+    UnsupportedOperand { operator: &'static str, ty: String, span: Option<SourceSpan> },
 }
 
 impl TypeError {
@@ -99,6 +102,7 @@ impl TypeError {
             TypeError::NonExhaustiveMatch { span, .. } => *span,
             TypeError::AssignToImmutable { span, .. } => *span,
             TypeError::OutsideLoop { span, .. } => *span,
+            TypeError::UnsupportedOperand { span, .. } => *span,
             _ => None,
         }
     }
@@ -187,6 +191,8 @@ pub enum Constraint {
     Trait { ty: Type, trait_name: String, args: Vec<Type> },
     /// The type must be Int or Float
     Numeric { ty: Type },
+    /// The operator must work on values of the type
+    Operand { operator: HirBinaryOp, ty: Type, span: Option<SourceSpan> },
 }
 
 impl Constraint {
@@ -199,6 +205,11 @@ impl Constraint {
             Constraint::Linear { ty } => Constraint::Linear { ty: ty.apply_subst(subst) },
             Constraint::Affine { ty } => Constraint::Affine { ty: ty.apply_subst(subst) },
             Constraint::Numeric { ty } => Constraint::Numeric { ty: ty.apply_subst(subst) },
+            Constraint::Operand { operator, ty, span } => Constraint::Operand {
+                operator: operator.clone(),
+                ty: ty.apply_subst(subst),
+                span: *span,
+            },
             Constraint::RegionOutlives { longer, shorter } => Constraint::RegionOutlives {
                 longer: longer.clone(),
                 shorter: shorter.clone(),
@@ -225,6 +236,7 @@ impl Constraint {
             Constraint::Linear { ty } => ty.free_vars(),
             Constraint::Affine { ty } => ty.free_vars(),
             Constraint::Numeric { ty } => ty.free_vars(),
+            Constraint::Operand { ty, .. } => ty.free_vars(),
             Constraint::RegionOutlives { .. } => HashSet::new(),
             Constraint::Effect { ty, .. } => ty.free_vars(),
             Constraint::Trait { ty, args, .. } => {
@@ -521,6 +533,17 @@ impl TypeEnv {
         }
     }
 
+    /// An environment with the same bindings that collects its own constraints, for the caller
+    /// to add to this one.
+    fn inner_scope(&self) -> Self {
+        Self {
+            bindings: self.bindings.clone(),
+            constraints: Vec::new(),
+            next_var_id: self.next_var_id.clone(),
+            region_constraints: Vec::new(),
+        }
+    }
+
     pub fn fresh_var(&mut self) -> TypeVar {
         TypeVar(self.next_var_id.fetch_add(1, Ordering::Relaxed))
     }
@@ -536,6 +559,28 @@ impl TypeEnv {
     pub fn add_region_constraint(&mut self, longer: Region, shorter: Region) {
         self.region_constraints.push((longer, shorter));
     }
+}
+
+/// The symbol of an operator that doesn't work on values of a type. A type that isn't known is accepted.
+fn unsupported_operator(operator: &HirBinaryOp, ty: &Type) -> Option<&'static str> {
+    let is_number = matches!(ty, Type::Int | Type::Float | Type::Var(_));
+    let is_text = matches!(ty, Type::Str);
+    let is_array = matches!(ty, Type::Array { .. });
+    let (symbol, supported) = match operator {
+        HirBinaryOp::Add => ("+", is_number || is_text),
+        HirBinaryOp::Sub => ("-", is_number),
+        HirBinaryOp::Mul => ("*", is_number),
+        HirBinaryOp::Div => ("/", is_number),
+        HirBinaryOp::Eq => ("==", !is_array),
+        HirBinaryOp::Ne => ("!=", !is_array),
+        HirBinaryOp::Lt => ("<", !is_array && !is_text),
+        HirBinaryOp::Le => ("<=", !is_array && !is_text),
+        HirBinaryOp::Gt => (">", !is_array && !is_text),
+        HirBinaryOp::Ge => (">=", !is_array && !is_text),
+        // These have one operand type, which unification checks
+        HirBinaryOp::Rem | HirBinaryOp::And | HirBinaryOp::Or | HirBinaryOp::Assign => return None,
+    };
+    (!supported).then_some(symbol)
 }
 
 /// Trait implementation record
@@ -580,6 +625,8 @@ pub struct TypeChecker {
     pub type_decls: HashMap<String, HirTypeDecl>,
     /// Signatures of the program's functions
     functions: HashMap<String, TypeScheme>,
+    /// Return type of the function being checked
+    return_type: Option<Type>,
 }
 
 impl TypeChecker {
@@ -594,6 +641,7 @@ impl TypeChecker {
             structs: HashMap::new(),
             type_decls: HashMap::new(),
             functions: HashMap::new(),
+            return_type: None,
         }
     }
 
@@ -930,7 +978,7 @@ impl TypeChecker {
 
     fn check_fn_decl(&mut self, fn_decl: &HirFnDecl) -> Result<(), Vec<TypeError>> {
         // Create new environment for function with built-ins
-        let mut fn_env = self.env.clone();
+        let mut fn_env = self.env.inner_scope();
         self.add_builtin_types_to_env(&mut fn_env);
         fn_env.bindings.extend(self.functions.clone());
         
@@ -992,6 +1040,7 @@ impl TypeChecker {
         }
 
         // Check body
+        self.return_type = Some(expected_ret.clone());
         let body_type = self.check_block(&fn_decl.body, &mut fn_env)?;
         
         // Check return type
@@ -1038,6 +1087,10 @@ impl TypeChecker {
         
         // Variables declared in the block end with it
         env.bindings = outer_bindings;
+        if block.always_returns() {
+            // The block never gives a value, so it fits wherever one is expected
+            return Ok(Type::Var(env.fresh_var()));
+        }
         Ok(last_type)
     }
 
@@ -1066,11 +1119,14 @@ impl TypeChecker {
                 Ok(Type::Unit)
             }
             HirStmt::Return(return_stmt) => {
-                if let Some(expr) = &return_stmt.value {
-                    self.check_expr_with_env(expr, env)
-                } else {
-                    Ok(Type::Unit)
+                let value_type = match &return_stmt.value {
+                    Some(expr) => self.check_expr_with_env(expr, env)?,
+                    None => Type::Unit,
+                };
+                if let Some(return_type) = &self.return_type {
+                    env.add_constraint(Constraint::Equal { left: value_type, right: return_type.clone() });
                 }
+                Ok(Type::Var(env.fresh_var()))
             }
             HirStmt::Expr(expr) => self.check_expr_with_env(expr, env),
             HirStmt::Continue(_) | HirStmt::Break(_) => Ok(Type::Unit),
@@ -1117,6 +1173,7 @@ impl TypeChecker {
             HirExpr::If { span, .. } => *span,
             HirExpr::Match { span, .. } => *span,
             HirExpr::For { span, .. } => *span,
+            HirExpr::Array { span, .. } => *span,
             HirExpr::Index { span, .. } => *span,
             HirExpr::Try(_, span) => *span,
             HirExpr::While { span, .. } => *span,
@@ -1165,7 +1222,7 @@ impl TypeChecker {
                 
                 Ok(return_type)
             }
-            HirExpr::Binary { left, op, right, .. } => {
+            HirExpr::Binary { left, op, right, span } => {
                 let left_type = self.check_expr_with_env(left, env)?;
                 let right_type = self.check_expr_with_env(right, env)?;
                 
@@ -1173,6 +1230,12 @@ impl TypeChecker {
                 env.add_constraint(Constraint::Equal {
                     left: left_type.clone(),
                     right: right_type,
+                });
+                
+                env.add_constraint(Constraint::Operand {
+                    operator: op.clone(),
+                    ty: left_type.clone(),
+                    span: span.map(|s| SourceSpan { start: s.start, end: s.end, line: s.line, column: s.column }),
                 });
                 
                 match op {
@@ -1229,12 +1292,12 @@ impl TypeChecker {
                     Ok(Type::Unit)
                 }
             }
-            HirExpr::Match { expr, arms, span } => {
+            whole @ HirExpr::Match { expr, arms, span } => {
                 let expr_type = self.check_expr_with_env(expr, env)?;
                 let return_type = Type::Var(env.fresh_var());
                 
                 for arm in arms {
-                    let mut arm_env = env.clone();
+                    let mut arm_env = env.inner_scope();
                     let pattern_type = self.check_pattern(&arm.pattern, &mut arm_env)?;
                     
                     // Check guard condition if present
@@ -1259,6 +1322,14 @@ impl TypeChecker {
                     
                     env.constraints.extend(arm_env.constraints);
                     env.region_constraints.extend(arm_env.region_constraints);
+                }
+
+                // When every arm returns, no value is left for the code after the match
+                if arms.iter().all(|arm| arm.body.always_returns()) && !whole.always_returns() {
+                    self.errors.push(TypeError::NonExhaustiveMatch {
+                        missing: vec!["_".to_string()],
+                        span: self.current_span,
+                    });
                 }
 
                 // Check exhaustiveness
@@ -1321,7 +1392,7 @@ impl TypeChecker {
                     right: Type::Array { element_type: Box::new(item_type.clone()), size: None },
                 });
                 
-                let mut body_env = env.clone();
+                let mut body_env = env.inner_scope();
                 body_env.bindings.insert(item.clone(), TypeScheme {
                     vars: vec![],
                     ty: item_type,
@@ -1338,6 +1409,17 @@ impl TypeChecker {
                 env.region_constraints.extend(body_env.region_constraints);
                 
                 Ok(Type::Unit)
+            }
+            HirExpr::Array { elements, .. } => {
+                let element_type = Type::Var(env.fresh_var());
+                for element in elements {
+                    let ty = self.check_expr_with_env(element, env)?;
+                    env.add_constraint(Constraint::Equal { left: element_type.clone(), right: ty });
+                }
+                Ok(Type::Array {
+                    element_type: Box::new(element_type),
+                    size: Some(elements.len() as u64),
+                })
             }
             HirExpr::Index { base, index, .. } => {
                 let base_type = self.check_expr_with_env(base, env)?;
@@ -1560,6 +1642,7 @@ impl TypeChecker {
         let constraints = std::mem::take(&mut self.env.constraints);
         let mut trait_constraints = Vec::new();
         let mut numeric_types = Vec::new();
+        let mut operands = Vec::new();
 
         for constraint in constraints {
             let constraint = constraint.apply_subst(&subst);
@@ -1606,6 +1689,7 @@ impl TypeChecker {
                     trait_constraints.push(constraint);
                 }
                 Constraint::Numeric { ty } => numeric_types.push(ty),
+                Constraint::Operand { operator, ty, span } => operands.push((operator, ty, span)),
             }
         }
 
@@ -1637,6 +1721,13 @@ impl TypeChecker {
                     found: ty.to_string(),
                     span: None,
                 });
+            }
+        }
+
+        for (operator, ty, span) in operands {
+            let ty = ty.apply_subst(&subst);
+            if let Some(operator) = unsupported_operator(&operator, &ty) {
+                self.errors.push(TypeError::UnsupportedOperand { operator, ty: ty.to_string(), span });
             }
         }
 
@@ -1704,8 +1795,11 @@ impl TypeChecker {
                 }
                 Ok(subst)
             }
-            (Type::Array { element_type: e1, size: _ }, Type::Array { element_type: e2, size: _ }) => {
-                // Array types unify if their element types unify; size is checked separately
+            (Type::Array { element_type: e1, size: s1 }, Type::Array { element_type: e2, size: s2 }) => {
+                // Indexing and `for` take an array of any size
+                if s1.is_some() && s2.is_some() && s1 != s2 {
+                    return Err(TypeError::CannotUnify(left.to_string(), right.to_string()));
+                }
                 self.unify(e1, e2)
             }
             (Type::Ref { region: r1, ty: t1 }, Type::Ref { region: r2, ty: t2 }) => {

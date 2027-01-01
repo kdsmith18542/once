@@ -41,6 +41,28 @@ pub extern "C" fn once_show_bool(value: i64) -> *mut c_char {
     show(format_args!("{}", value != 0))
 }
 
+/// The text of `first` followed by the text of `second`, in new memory.
+#[no_mangle]
+pub unsafe extern "C" fn once_join_text(first: *const c_char, second: *const c_char) -> *mut c_char {
+    let first = CStr::from_ptr(first).to_bytes();
+    // Takes the zero byte at the end too
+    let second = CStr::from_ptr(second).to_bytes_with_nul();
+    let Some(length) = first.len().checked_add(second.len()) else { abort() };
+    let joined: *mut u8 = malloc(length).cast();
+    if joined.is_null() {
+        abort();
+    }
+    joined.copy_from_nonoverlapping(first.as_ptr(), first.len());
+    joined.add(first.len()).copy_from_nonoverlapping(second.as_ptr(), second.len());
+    joined.cast()
+}
+
+/// Whether two texts have the same characters: 1 or 0.
+#[no_mangle]
+pub unsafe extern "C" fn once_same_text(first: *const c_char, second: *const c_char) -> i64 {
+    (CStr::from_ptr(first) == CStr::from_ptr(second)).into()
+}
+
 /// An array starts with a header of two words, and the second is the length.
 #[no_mangle]
 pub unsafe extern "C" fn once_runtime_load_length(array: *const i64) -> i64 {

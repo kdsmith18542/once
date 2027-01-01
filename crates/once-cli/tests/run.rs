@@ -201,3 +201,244 @@ fn a_missing_linker_is_explained() {
         .unwrap();
     assert_fails(&output, "`cc` isn't installed. Install");
 }
+
+// Early return
+
+#[test]
+fn return_leaves_the_function_from_any_depth() {
+    let output = run(r#"fn sign(x: Int) -> Int { if x < 0 { return -1 } if x == 0 { return 0 } 1 }
+    fn find(xs: [Int; 4], wanted: Int) -> Int {
+        var i = 0
+        for x in xs { if x == wanted { return i } i += 1 }
+        -1
+    }
+    fn compare(a: Int, b: Int) -> Str {
+        while a > 0 {
+            if b > 0 { if a > b { return "more" } else { return "less" } } else { return "none" }
+        }
+        "zero"
+    }
+    fn main() -> Int {
+        print(show(sign(-5)) + show(sign(0)) + show(sign(9)))
+        print(show(find([4, 8, 15, 16], 15)) + show(find([4, 8, 15, 16], 1)))
+        print(compare(3, 1) + compare(1, 3) + compare(1, 0) + compare(0, 0))
+        if sign(2) == 1 { return 3 }
+        print("not reached")
+        4
+    }"#);
+    assert_runs(&output, "-101\n2-1\nmorelessnonezero\n", 3);
+}
+
+#[test]
+fn return_in_one_branch_leaves_the_value_to_the_others() {
+    let output = run(r#"fn half(x: Float) -> Float { let y = if x < 0.0 { return 0.0 } else { x }; y / 2.0 }
+    fn pick(n: Int) -> Int { let m = match n { 1 => { return 100 } 2 => 20, _ => 30 } m + 1 }
+    fn positive(n: Int) -> Bool { n > 0 && { return false } }
+    fn main() -> Unit {
+        print(show(half(-3.0)) + " " + show(half(3.0)))
+        print(show(pick(1)) + " " + show(pick(2)) + " " + show(pick(3)))
+        print(show(positive(1)) + " " + show(positive(-1)))
+    }"#);
+    assert_runs(&output, "0.0 1.5\n100 21 31\nfalse false\n", 0);
+}
+
+#[test]
+fn code_after_a_return_does_not_run() {
+    let output = run(r#"fn first(x: Int) -> Int { return x; let y = 5.5; print("not reached") y }
+    fn branches(x: Int) -> Float { if x > 1 { return 1.5 } else { return 2.5 } print("not reached") }
+    fn arms(x: Bool) -> Str { match x { true => { return "yes" } false => { return "no" } } }
+    fn main() -> Unit {
+        print(show(first(4)) + " " + show(branches(1)) + " " + show(branches(2)))
+        print(arms(true) + " " + arms(false))
+    }"#);
+    assert_runs(&output, "4 2.5 1.5\nyes no\n", 0);
+}
+
+#[test]
+fn returned_values_must_fit_the_function() {
+    let check = |body: &str, message: &str| {
+        assert_fails(&run(&format!("fn f(x: Int) -> Int {{ {body} }}\nfn main() -> Unit {{ }}")), message);
+    };
+    check("if x < 0 { return \"a\" } 1", "Cannot unify types: Str and Int");
+    check("if x < 0 { return } 1", "Cannot unify types: Unit and Int");
+    check("if x < 0 { return 1 }", "Cannot unify types: Unit and Int");
+    check("while true { return 1 }", "Cannot unify types: Unit and Int");
+    check("match x { 1 => { return 1 } 2 => { return 2 } }", "Non-exhaustive match");
+    check("match x { 1 => { return 1 } y if y > 2 => { return 2 } }", "Non-exhaustive match");
+}
+
+#[test]
+fn a_linear_value_must_be_used_before_every_return() {
+    let source = |body: &str| {
+        format!(
+            "fn take(x: lin Int) -> Bool {{ let y = x; true }}
+             fn f(x: lin Int, n: Int) -> Bool {{ {body} }}
+             fn main() -> Unit {{ }}"
+        )
+    };
+    for body in [
+        "if n > 1 { return take(x) } take(x)",
+        "if n > 1 { return take(x) } else { print(\"no\") } take(x)",
+        "match n { 1 => { return take(x) } _ => print(\"no\") } take(x)",
+        "match n { 1 => { return take(x) } _ => { return take(x) } }",
+    ] {
+        assert_runs(&run(&source(body)), "", 0);
+    }
+    for body in ["if n > 1 { return true } take(x)", "match n { 1 => { return true } _ => { return take(x) } }"] {
+        assert_fails(&run(&source(body)), "x (not consumed)");
+    }
+    // The right side may not run
+    assert_fails(&run(&source("n > 1 && take(x)")), "usage mismatch");
+}
+
+// && and ||
+
+#[test]
+fn and_or_stop_when_the_answer_is_known() {
+    let output = run(r#"fn t(name: Str) -> Bool { print(name) true }
+    fn f(name: Str) -> Bool { print(name) false }
+    fn main() -> Unit {
+        print(show(f("a") && t("b")))
+        print(show(t("c") && f("d")))
+        print(show(t("e") || t("f")))
+        print(show(f("g") || t("h")))
+        print(show(f("i") && t("j") || t("k") && t("l")))
+        print(show(t("m") && (f("n") || f("o")) && t("p")))
+        let xs = [1, 2]
+        var i = 0
+        while i < 2 && xs[i] > 0 { i += 1 }
+        print(show(i))
+    }"#);
+    assert_runs(
+        &output,
+        "a\nfalse\nc\nd\nfalse\ne\ntrue\ng\nh\ntrue\ni\nk\nl\ntrue\nm\nn\no\nfalse\n2\n",
+        0,
+    );
+}
+
+// Text
+
+#[test]
+fn plus_joins_text() {
+    let output = run(r#"fn repeat(text: Str, n: Int) -> Str {
+        var result = ""
+        var i = 0
+        while i < n { result += text i += 1 }
+        result
+    }
+    fn greet(name) -> Str { "Hello, " + name + "!" }
+    fn main() -> Unit {
+        print(greet("é日本"))
+        print(repeat("ab", 3) + "" + show(1) + show(2.5) + show(true))
+        print("[" + repeat("x", 0) + "]")
+        if repeat("0123456789", 2000) == repeat("01234567890123456789", 1000) { print("long") }
+    }"#);
+    assert_runs(&output, "Hello, é日本!\nababab12.5true\n[]\nlong\n", 0);
+}
+
+#[test]
+fn text_is_compared_by_its_characters() {
+    let output = run(r#"fn name(text: Str) -> Int { match text { "ab" => 1, "abc" => 2, _ => 3 } }
+    fn main() -> Unit {
+        print(show("a" + "b" == "ab") + show("a" + "b" != "ab") + show("a" + "b" == "abc") + show("" == "a"))
+        print(show(name("a" + "b")) + show(name("ab" + "c")) + show(name("")))
+    }"#);
+    assert_runs(&output, "truefalsefalsefalse\n123\n", 0);
+}
+
+#[test]
+fn operators_reject_types_they_do_not_work_on() {
+    for (expr, message) in [
+        ("\"a\" + 1", "Cannot unify types: Str and Int"),
+        ("\"a\" - \"b\"", "`-` doesn't work on Str values"),
+        ("\"a\" < \"b\"", "`<` doesn't work on Str values"),
+        ("true + true", "`+` doesn't work on Bool values"),
+        ("[1] + [2]", "`+` doesn't work on [Int; 1] values"),
+        ("[1] == [1]", "`==` doesn't work on [Int; 1] values"),
+    ] {
+        assert_fails(&run(&format!("fn main() -> Unit {{ let x = {expr} }}")), message);
+    }
+    let unknown = "fn twice(text) -> Str { text + text }\nfn main() -> Unit { print(twice(\"a\")) }";
+    assert_fails(&run(unknown), "`+` needs a value that is known to be");
+    let generic = "fn same<T>(a: T, b: T) -> Bool { a == b }\nfn main() -> Unit { print(show(same(\"a\", \"b\"))) }";
+    assert_fails(&run(generic), "`==` needs a value that is known to be");
+}
+
+// Array literals
+
+#[test]
+fn array_literals_hold_each_type() {
+    let output = run(r#"fn sum(xs: [Float; 3]) -> Float { var total = 0.0 for x in xs { total += x } total }
+    fn first<T>(xs: [T; 2]) -> T { xs[0] }
+    fn squares(n: Int) -> [Int; 3] { let m = n + 1; [n * n, m * m, (m + 1) * (m + 1),] }
+    fn count(xs: [Float; 0]) -> Int { var n = 0 for x in xs { n += 1 } n }
+    fn main() -> Unit {
+        let xs = squares(3)
+        print(show(xs[0]) + " " + show(xs[1]) + " " + show(xs[2]))
+        print(show(sum([1.5, 2.25, -4.0])))
+        print(first(["a" + "b", "c"]) + show(first([true, false])))
+        for row in [[1, 2], [3, 4]] { for x in row { print(show(x)) } }
+        print(show(count([])))
+        let ys = if xs[0] == 9 { [1.5, 2.5] } else { [3.5, 4.5] }
+        print(show(ys[1]) + show([10, 20][1]))
+    }"#);
+    assert_runs(&output, "9 16 25\n-0.25\nabtrue\n1\n2\n3\n4\n0\n2.520\n", 0);
+}
+
+#[test]
+fn array_elements_are_evaluated_in_order() {
+    let output = run(r#"fn say(n: Int) -> Int { print(show(n)) n * 10 }
+    fn stop(n: Int) -> Int { let xs = [say(n), { return 0 }, say(3)]; 1 }
+    fn main() -> Int { let xs = [say(1), say(2)] stop(5) + xs[1] }"#);
+    assert_runs(&output, "1\n2\n5\n", 20);
+}
+
+#[test]
+fn an_index_outside_an_array_literal_stops_the_program() {
+    for index in ["2", "0 - 1"] {
+        let output = run(&format!("fn main() -> Unit {{ let xs = [1, 2] let i = {index} print(\"a\") print(show(xs[i])) }}"));
+        assert_eq!(text(&output.stdout), "a\n");
+        assert!(text(&output.stderr).contains("The program stopped"), "{}", text(&output.stderr));
+        assert!(!matches!(output.status.code(), Some(0 | 1)), "{}", output.status);
+    }
+}
+
+#[test]
+fn array_literals_that_cannot_work_are_explained() {
+    for (body, message) in [
+        ("let xs = [1, \"a\"]", "Cannot unify types: Int and Str"),
+        ("let xs: [Int; 2] = [1, 2, 3]", "Cannot unify types: [Int; 3] and [Int; 2]"),
+        ("let xs = [1 2]", "Expected ',' or ']'"),
+        ("let n = 1\n[n, 2]", "end the statement before it with ';'"),
+        ("let xs = []\nprint(show(xs[0]))", "`show` needs a value that is known to be"),
+    ] {
+        assert_fails(&run(&format!("fn main() -> Unit {{ {body} }}")), message);
+    }
+}
+
+/// `-`, `(` and `[` would continue other expressions.
+#[test]
+fn a_statement_can_follow_a_block_without_a_semicolon() {
+    let output = run(r#"fn minus(n: Int) -> Int { while n > 5 { return n } -1 }
+    fn parentheses(n: Int) -> Int { if n > 5 { return n } (n + 1) * 2 }
+    fn brackets(n: Int) -> [Int; 2] { for x in [1] { } [n, n + 1] }
+    fn main() -> Unit {
+        print(show(minus(1)) + show(minus(6)))
+        print(show(parentheses(1)) + show(parentheses(6)))
+        print(show(brackets(1)[1]))
+    }"#);
+    assert_runs(&output, "-16\n46\n2\n", 0);
+}
+
+#[test]
+fn programs_with_many_functions_and_loops_compile() {
+    let count = 60;
+    let mut source = String::new();
+    for i in 0..count {
+        source += &format!(
+            "fn f{i}(n: Int) -> Int {{ for x in [1, 2] {{ if x == n {{ return {i} }} }} match n {{ 3 => 1, _ => 2 }} }}\n"
+        );
+    }
+    source += "fn main() -> Int { f59(2) + f0(3) }";
+    assert_runs(&run(&source), "", 60);
+}

@@ -110,6 +110,13 @@ MirOp::FreeRegion { region: Region }
 
 **Region invariant**: Must post-dominate all `Allocate` ops for the same region and must dominate all exits from the function.
 
+#### MakeArray
+Semantics: Allocates an array, stores `elements` in order and puts the pointer in `dest`.
+
+```
+MirOp::MakeArray { elements: Vec<MirLocation>, dest: MirLocation }
+```
+
 ### 3.3. Computation
 
 #### LoadLiteral
@@ -135,7 +142,7 @@ MirBinOp ::= Add | Sub | Mul | Div
 
 | Op | Signature | Description |
 |:---|:----------|:------------|
-| Add | `Int × Int → Int`, `Float × Float → Float` | Addition |
+| Add | `Int × Int → Int`, `Float × Float → Float`, `Str × Str → Str` | Addition, or joining text |
 | Sub | `Int × Int → Int`, `Float × Float → Float` | Subtraction |
 | Mul | `Int × Int → Int`, `Float × Float → Float` | Multiplication |
 | Div | `Int × Int → Int`, `Float × Float → Float` | Division (panics on div-by-zero) |
@@ -381,6 +388,8 @@ The codegen emits a **trap table** mapping PC offsets to trap reasons:
 | `Literal(n)` | `LoadLiteral { value, dest }` |
 | `Ident(x)` | `Move { from: slot(x), to: dest }` |
 | `Binary(left, op, right)` | Lower left → temp1, lower right → temp2, `BinOp { op, left: temp1, right: temp2, dest }` |
+| `left && right`, `left \|\| right` | Lower left, `Move` to dest, `Branch` past the right side when left decides the result, lower right, `Move` to dest |
+| `[a, b, c]` | Lower each element to temp, `MakeArray { elements, dest }` |
 | `If(cond, then, else)` | Lower cond, `Branch`, then-block with `Label`/`Jump`, else-block with `Label`/`Jump` |
 | `Match(scrutinee, arms)` | Lower scrutinee, for each arm: `Branch`/`Jump` to arm body, end `Label` |
 | `f(args)` | Lower each arg to temp, `Call { f, args, dest }` |

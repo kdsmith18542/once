@@ -36,8 +36,24 @@ pub(crate) fn infer_value_types(
                 right,
                 dest,
             } => {
-                let left = type_of(&types, left);
-                expect_same_kind(&function.name, &left, &type_of(&types, right))?;
+                let (left, right) = (type_of(&types, left), type_of(&types, right));
+                expect_same_kind(&function.name, &left, &right)?;
+                if is_unknown(&left) && is_unknown(&right) {
+                    // These do different things for text than for numbers
+                    let symbol = match op {
+                        MirBinOp::Add => Some("+"),
+                        MirBinOp::Eq => Some("=="),
+                        MirBinOp::Ne => Some("!="),
+                        _ => None,
+                    };
+                    if let Some(symbol) = symbol {
+                        return Err(format!(
+                            "in `{}`, `{symbol}` needs a value that is known to be Int, Float, Bool or Str; \
+                             a parameter needs a type annotation, and a type parameter can't be used here",
+                            function.name
+                        ));
+                    }
+                }
                 let ty = match op {
                     MirBinOp::Eq
                     | MirBinOp::Ne
@@ -52,7 +68,13 @@ pub(crate) fn infer_value_types(
                     | MirBinOp::Mul
                     | MirBinOp::Div
                     | MirBinOp::Rem
-                    | MirBinOp::Move => left,
+                    | MirBinOp::Move => {
+                        if is_unknown(&left) {
+                            right
+                        } else {
+                            left
+                        }
+                    }
                 };
                 (dest, ty)
             }
@@ -64,6 +86,13 @@ pub(crate) fn infer_value_types(
             } => {
                 let args: Vec<_> = args.iter().map(|arg| type_of(&types, arg)).collect();
                 (result, call_type(callee, &args, signatures)?)
+            }
+            MirOp::MakeArray { elements, dest } => {
+                let element = elements.first().map_or(HirType::Hole, |first| type_of(&types, first));
+                for other in elements {
+                    expect_same_kind(&function.name, &element, &type_of(&types, other))?;
+                }
+                (dest, HirType::Array(Box::new(element), elements.len()))
             }
             MirOp::LoadLength { dest, .. } => (dest, HirType::Int),
             MirOp::Allocate { dest, .. } => (dest, HirType::Hole),
@@ -122,6 +151,11 @@ fn type_of(types: &ValueTypes, location: &MirLocation) -> HirType {
     types.get(location).cloned().unwrap_or(HirType::Hole)
 }
 
+/// Whether the type isn't known. A parameter without an annotation has the type `Unit` in MIR.
+fn is_unknown(ty: &HirType) -> bool {
+    matches!(ty, HirType::Hole | HirType::Unit | HirType::Ident(_))
+}
+
 fn expect_same_kind(function: &str, left: &HirType, right: &HirType) -> Result<(), String> {
     if (*left == HirType::Float) == (*right == HirType::Float) {
         Ok(())
@@ -158,6 +192,8 @@ fn bind_type_args(
     type_args: &mut HashMap<String, HirType>,
 ) -> Result<(), ()> {
     match (param, arg) {
+        // The element type of `[]` isn't known, and nothing reads an element
+        (HirType::Array(..), HirType::Array(_, 0)) => Ok(()),
         (HirType::Array(param, _), HirType::Array(arg, _)) => bind_type_args(param, arg, type_args),
         (HirType::Generic(_, params), HirType::Generic(_, args))
         | (HirType::Tuple(params), HirType::Tuple(args)) => params

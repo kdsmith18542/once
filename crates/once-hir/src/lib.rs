@@ -241,6 +241,8 @@ pub enum HirExpr {
         body: HirBlock,
         span: Option<HirSpan>,
     },
+    /// Array literal: [a, b, c]
+    Array { elements: Vec<HirExpr>, span: Option<HirSpan> },
     /// Array indexing
     Index {
         base: Box<HirExpr>,
@@ -275,6 +277,51 @@ pub struct HirMatchArm {
     pub pattern: HirPattern,
     pub guard: Option<HirExpr>,
     pub body: HirExpr,
+}
+
+impl HirBlock {
+    /// Whether running the block always returns from the function.
+    pub fn always_returns(&self) -> bool {
+        self.statements.iter().any(|stmt| match stmt {
+            HirStmt::Return(_) => true,
+            HirStmt::Let(let_stmt) => let_stmt.value.always_returns(),
+            HirStmt::Expr(expr) => expr.always_returns(),
+            HirStmt::Using(using_stmt) => using_stmt.init.always_returns() || using_stmt.body.always_returns(),
+            HirStmt::Continue(_) | HirStmt::Break(_) => false,
+        })
+    }
+}
+
+impl HirExpr {
+    /// Whether evaluating the expression always returns from the function, as an `if` does
+    /// when both of its branches return.
+    pub fn always_returns(&self) -> bool {
+        match self {
+            HirExpr::Block(block, _) => block.always_returns(),
+            HirExpr::If { condition, then_branch, else_branch, .. } => {
+                condition.always_returns()
+                    || then_branch.always_returns()
+                        && else_branch.as_ref().is_some_and(|branch| branch.always_returns())
+            }
+            HirExpr::Match { expr, arms, .. } => {
+                expr.always_returns()
+                    || arms.iter().all(|arm| arm.body.always_returns()) && Self::arms_cover_all_values(arms)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether one of the arms always runs. The type checker makes sure that arms for `Bool`
+    /// and enum values cover every case.
+    fn arms_cover_all_values(arms: &[HirMatchArm]) -> bool {
+        let without_guard = || arms.iter().filter(|arm| arm.guard.is_none()).map(|arm| &arm.pattern);
+        without_guard().any(|pattern| matches!(pattern, HirPattern::Ident(_) | HirPattern::Wildcard))
+            || without_guard().count() == arms.len()
+                && !arms.is_empty()
+                && without_guard().all(|pattern| {
+                    matches!(pattern, HirPattern::EnumVariant { .. } | HirPattern::Literal(HirLiteral::Bool(_)))
+                })
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -735,6 +782,10 @@ fn resolve_stmt(&mut self, stmt: Stmt) -> HirStmt {
                     span: hir_span,
                 }
             }
+            Expr::Array { elements, span } => HirExpr::Array {
+                elements: elements.into_iter().map(|e| self.resolve_expr(e)).collect(),
+                span: span.map(|s| HirSpan::from(s)),
+            },
             Expr::Index { base, index, span } => {
                 let hir_span = span.map(|s| HirSpan::from(s));
                 HirExpr::Index {

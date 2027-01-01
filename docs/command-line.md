@@ -12,7 +12,7 @@
 | `once test [--dir DIR] [--filter TEXT] [--deterministic]` | run the test functions in `tests/` or `DIR` |
 | `once new NAME` | create a project directory with a program that runs |
 
-`once build` names the executable after the input file and writes it to the current directory. An object file has no `print`, `show` or array length function; the code that links to it provides `print`, `once_show_int`, `once_show_float`, `once_show_bool` and `once_runtime_load_length`.
+`once build` names the executable after the input file and writes it to the current directory. An object file has none of Once's built-in functions. The code that links to it provides those that the program uses: `print`, `once_show_int`, `once_show_float`, `once_show_bool`, `once_join_text`, `once_same_text`, `once_runtime_load_length`, and `malloc` for array literals.
 
 `build`, `build-project` and `run` need the system's linker to make an executable. On Linux and macOS that is `cc`. On Windows it is the linker of the Visual Studio Build Tools, which `once` finds without a developer prompt.
 

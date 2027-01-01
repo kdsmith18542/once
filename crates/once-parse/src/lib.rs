@@ -272,6 +272,8 @@ pub enum Expr {
         body: Block,
         span: Option<Span>,
     },
+    /// Array literal: [a, b, c]
+    Array { elements: Vec<Expr>, span: Option<Span> },
     /// Array indexing
     Index {
         base: Box<Expr>,
@@ -1694,6 +1696,7 @@ Ok(ReturnStmt { value, span: Some(start_span) })
                         left = Expr::Binary { left: Box::new(left), op: BinaryOp::Add, right: Box::new(right), span: None };
                         continue;
                     }
+                    Token::Minus if Self::has_no_value(&left) => {}
                     Token::Minus => {
                         tokens.next();
                         let right = Self::parse_mul_expr(tokens)?;
@@ -1778,12 +1781,19 @@ Ok(ReturnStmt { value, span: Some(start_span) })
         }
     }
 
+    /// Whether the expression is a loop or an `if` without an `else`. The next statement may start
+    /// right after it with `-`, `(` or `[`, which would continue any other expression.
+    fn has_no_value(expr: &Expr) -> bool {
+        matches!(expr, Expr::For { .. } | Expr::While { .. } | Expr::If { else_branch: None, .. })
+    }
+
     // Precedence level 9: Postfix function calls, array indexing
     fn parse_postfix_expr(tokens: &mut std::iter::Peekable<std::vec::IntoIter<TokenWithSpan>>) -> Result<Expr, String> {
         let mut expr = Self::parse_primary(tokens)?;
         loop {
             if let Some(t) = tokens.peek() {
                 match t.token {
+                    Token::LParen | Token::LBracket if Self::has_no_value(&expr) => break,
                     Token::LParen => {
                         // Function call
                         tokens.next(); // consume (
@@ -1814,10 +1824,18 @@ Ok(ReturnStmt { value, span: Some(start_span) })
                     Token::LBracket => {
                         // Array indexing
                         tokens.next(); // consume [
-                        let index = Self::parse_expr(tokens)?;
-                        if !matches!(tokens.next().map(|t| t.token), Some(Token::RBracket)) {
-                            return Err("Expected ']'".to_string());
-                        }
+                        let index = match tokens.peek().map(|t| &t.token) {
+                            Some(Token::RBracket) => None,
+                            _ => Some(Self::parse_expr(tokens)?),
+                        };
+                        let index = match (index, tokens.next().map(|t| t.token)) {
+                            (Some(index), Some(Token::RBracket)) => index,
+                            (None, _) | (_, Some(Token::Comma)) => {
+                                return Err("Expected one index in '[...]'. To start an array literal here, \
+                                            end the statement before it with ';'".to_string());
+                            }
+                            _ => return Err("Expected ']'".to_string()),
+                        };
                         expr = Expr::Index { base: Box::new(expr), index: Box::new(index), span: None };
                         continue;
                     }
@@ -1930,6 +1948,10 @@ Ok(ReturnStmt { value, span: Some(start_span) })
                     }
                     Ok(expr)
                 }
+                Token::LBracket => {
+                    let start = Span::from(t.span);
+                    Self::parse_array_literal(tokens, start)
+                }
                 Token::LBrace => {
                     let lb = tokens.next().ok_or_else(|| "Expected '{'".to_string())?;
                     let block = Self::parse_block_with_span(tokens, Span::from(lb.span))?;
@@ -1953,6 +1975,25 @@ Ok(ReturnStmt { value, span: Some(start_span) })
             },
             None => Err("Unexpected end of input".to_string()),
         }
+    }
+
+    /// Array literal, which may have a comma after its last element
+    fn parse_array_literal(tokens: &mut Peekable<IntoIter<TokenWithSpan>>, start: Span) -> Result<Expr, String> {
+        tokens.next(); // consume [
+        let mut elements = Vec::new();
+        loop {
+            if matches!(tokens.peek().map(|t| &t.token), Some(Token::RBracket)) {
+                tokens.next();
+                break;
+            }
+            elements.push(Self::parse_expr(tokens)?);
+            match tokens.next().map(|t| t.token) {
+                Some(Token::Comma) => {}
+                Some(Token::RBracket) => break,
+                _ => return Err("Expected ',' or ']' in an array literal".to_string()),
+            }
+        }
+        Ok(Expr::Array { elements, span: Some(start) })
     }
 
     fn parse_if_expr(tokens: &mut std::iter::Peekable<std::vec::IntoIter<TokenWithSpan>>) -> Result<Expr, String> {

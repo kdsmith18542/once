@@ -247,6 +247,7 @@ PostfixSuffix ::= '.' ident                                    -- field access
 
 PrimaryExpr ::= literal
               | ident
+              | ArrayExpr
               | '(' Expr ')'
               | BlockExpr
               | IfExpr
@@ -259,7 +260,11 @@ PrimaryExpr ::= literal
               | SpawnExpr
               | GroupExpr
               | ReturnExpr
+
+ArrayExpr   ::= '[' [ Expr { ',' Expr } [ ',' ] ] ']'
 ```
+
+The elements of an array expression have the same type `T`. With `N` elements its type is `[T; N]`.
 
 ### **4.8. Block Expressions**
 

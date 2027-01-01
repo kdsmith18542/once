@@ -119,6 +119,8 @@ pub enum MirOp {
     Label { id: usize },
     /// Try block: instruments error context capture
     TryBlock { result: MirLocation },
+    /// Create an array that holds the elements, storing the pointer in dest
+    MakeArray { elements: Vec<MirLocation>, dest: MirLocation },
     /// Load the length of a collection (array/vec) into dest
     LoadLength { base: MirLocation, dest: MirLocation },
 }
@@ -409,7 +411,7 @@ impl MirGenerator {
         // Generate function body
         let body = self.generate_block(&fn_decl.body, &mut statements, &mut temp_count)?;
 
-        // Add implicit return if the last statement isn't a return
+        // Return the value of the last expression
         let mut statements = body.statements.clone();
         if statements.is_empty() || !matches!(statements.last().unwrap().op, MirOp::Return { .. }) {
             let return_type = fn_decl.return_type.clone().unwrap_or(HirType::Unit);
@@ -425,6 +427,8 @@ impl MirGenerator {
                 region: None,
             });
         }
+        // Code after an early return doesn't run, and may read values that are never set
+        remove_unreachable(&mut statements);
 
         Ok(MirFunction {
             name: fn_decl.name.clone(),
@@ -528,27 +532,32 @@ impl MirGenerator {
                 });
             }
             HirStmt::Return(return_stmt) => {
-                if let Some(expr) = &return_stmt.value {
-                    // Generate operations for the return expression
-                    let expr_ops = self.generate_expr(expr, temp_count)?;
-                    statements.extend(expr_ops);
-
-                    // Move result to return location
-                    let result_temp = MirLocation::Temp(*temp_count - 1);
-                    statements.push(MirStmt {
-                        op: MirOp::Return {
-                            value: Some(result_temp),
-                        },
-                        span: Span::new(0, 0, 0, 0),
-                        region: None,
-                    });
-                } else {
-                    statements.push(MirStmt {
-                        op: MirOp::Return { value: None },
-                        span: Span::new(0, 0, 0, 0),
-                        region: None,
-                    });
+                let value = match &return_stmt.value {
+                    Some(expr) => {
+                        statements.extend(self.generate_expr(expr, temp_count)?);
+                        Some(MirLocation::Temp(*temp_count - 1))
+                    }
+                    None => None,
+                };
+                // Returning from `using` statements drops their values, except the one returned
+                let returned = match &return_stmt.value {
+                    Some(HirExpr::Ident(name, _)) => self.lookup(name).cloned().flatten(),
+                    _ => None,
+                };
+                for location in self.using_values.iter().rev() {
+                    if returned.as_ref() != Some(location) {
+                        statements.push(MirStmt {
+                            op: MirOp::Drop { location: location.clone() },
+                            span: Span::new(0, 0, 0, 0),
+                            region: None,
+                        });
+                    }
                 }
+                statements.push(MirStmt {
+                    op: MirOp::Return { value },
+                    span: Span::new(0, 0, 0, 0),
+                    region: None,
+                });
             }
             HirStmt::Expr(expr) => {
                 let expr_ops = self.generate_expr(expr, temp_count)?;
@@ -783,6 +792,35 @@ impl MirGenerator {
                 });
                 *temp_count += 1;
             }
+            HirExpr::Binary { left, op: op @ (HirBinaryOp::And | HirBinaryOp::Or), right, .. } => {
+                let right_label = self.fresh_label();
+                let end_label = self.fresh_label();
+                let statement = |op| MirStmt { op, span: Span::new(0, 0, 0, 0), region: None };
+
+                statements.extend(self.generate_expr(left, temp_count)?);
+                let condition = MirLocation::Temp(*temp_count - 1);
+                let result = MirLocation::Temp(*temp_count);
+                *temp_count += 1;
+                statements.push(statement(MirOp::Move { from: condition.clone(), to: result.clone() }));
+
+                // The left side decides the result of `&&` when it is false, and of `||` when it is true
+                let (true_target, false_target) = match op {
+                    HirBinaryOp::And => (right_label, end_label),
+                    _ => (end_label, right_label),
+                };
+                statements.push(statement(MirOp::Branch { condition, true_target, false_target }));
+
+                statements.push(statement(MirOp::Label { id: right_label }));
+                statements.extend(self.generate_expr(right, temp_count)?);
+                statements.push(statement(MirOp::Move {
+                    from: MirLocation::Temp(*temp_count - 1),
+                    to: result.clone(),
+                }));
+                statements.push(statement(MirOp::Jump { target: end_label }));
+
+                statements.push(statement(MirOp::Label { id: end_label }));
+                self.push_result(result, &mut statements, temp_count);
+            }
             HirExpr::Binary { left, op, right, .. } => {
                 // Generate operations for left and right operands
                 let left_ops = self.generate_expr(left, temp_count)?;
@@ -902,8 +940,8 @@ impl MirGenerator {
                 });
                 self.push_result(result_temp, &mut statements, temp_count);
             }
-            HirExpr::Match { expr, arms, .. } => {
-                let scrutinee_ops = self.generate_expr(expr, temp_count)?;
+            HirExpr::Match { expr: scrutinee, arms, .. } => {
+                let scrutinee_ops = self.generate_expr(scrutinee, temp_count)?;
                 statements.extend(scrutinee_ops);
                 let scrutinee_temp = MirLocation::Temp(*temp_count - 1);
 
@@ -911,9 +949,12 @@ impl MirGenerator {
                 let result_temp = MirLocation::Temp(*temp_count);
                 *temp_count += 1;
 
-                for arm in arms {
+                // Arms that cover every value and return leave nothing to run after the last one
+                let last_always_matches = expr.always_returns();
+                for (i, arm) in arms.iter().enumerate() {
                     let arm_label = self.fresh_label();
                     let next_label = self.fresh_label();
+                    let no_match_label = if last_always_matches && i + 1 == arms.len() { arm_label } else { next_label };
                     self.push_scope();
 
                     match &arm.pattern {
@@ -945,7 +986,7 @@ impl MirGenerator {
                                 op: MirOp::Branch {
                                     condition: cmp_temp,
                                     true_target: arm_label,
-                                    false_target: next_label,
+                                    false_target: no_match_label,
                                 },
                                 span: Span::new(0, 0, 0, 0),
                                 region: None,
@@ -1006,7 +1047,7 @@ impl MirGenerator {
                                 op: MirOp::Branch {
                                     condition: cmp_temp,
                                     true_target: arm_label,
-                                    false_target: next_label,
+                                    false_target: no_match_label,
                                 },
                                 span: Span::new(0, 0, 0, 0),
                                 region: None,
@@ -1292,6 +1333,19 @@ impl MirGenerator {
                 });
                 self.push_result(result_temp, &mut statements, temp_count);
             }
+            HirExpr::Array { elements, .. } => {
+                let mut locations = Vec::new();
+                for element in elements {
+                    statements.extend(self.generate_expr(element, temp_count)?);
+                    locations.push(MirLocation::Temp(*temp_count - 1));
+                }
+                statements.push(MirStmt {
+                    op: MirOp::MakeArray { elements: locations, dest: MirLocation::Temp(*temp_count) },
+                    span: Span::new(0, 0, 0, 0),
+                    region: None,
+                });
+                *temp_count += 1;
+            }
             HirExpr::Index { base, index, .. } => {
                 // Generate operations for base and index
                 let base_ops = self.generate_expr(base, temp_count)?;
@@ -1544,6 +1598,43 @@ impl MirGenerator {
             HirPattern::Literal(_) | HirPattern::Wildcard => {}
         }
     }
+}
+
+/// Remove the statements that no path from the start of a function reaches.
+fn remove_unreachable(statements: &mut Vec<MirStmt>) {
+    let labels: HashMap<usize, usize> = statements
+        .iter()
+        .enumerate()
+        .filter_map(|(i, stmt)| match stmt.op {
+            MirOp::Label { id } => Some((id, i)),
+            _ => None,
+        })
+        .collect();
+
+    let mut reachable = vec![false; statements.len()];
+    let mut starts = vec![0];
+    while let Some(start) = starts.pop() {
+        for i in start..statements.len() {
+            if std::mem::replace(&mut reachable[i], true) {
+                break;
+            }
+            match &statements[i].op {
+                MirOp::Return { .. } => break,
+                MirOp::Jump { target } => {
+                    starts.extend(labels.get(target));
+                    break;
+                }
+                MirOp::Branch { true_target, false_target, .. } => {
+                    starts.extend(labels.get(true_target));
+                    starts.extend(labels.get(false_target));
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut reachable = reachable.into_iter();
+    statements.retain(|_| reachable.next().unwrap());
 }
 
 /// MIR pretty printer

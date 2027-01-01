@@ -217,6 +217,8 @@ impl LinearityEnv {
 pub struct LinearityChecker {
     pub env: LinearityEnv,
     errors: Vec<LinearityError>,
+    /// Names bound by the enclosing `using` statements
+    using_names: Vec<String>,
 }
 
 impl LinearityChecker {
@@ -224,6 +226,7 @@ impl LinearityChecker {
         Self {
             env: LinearityEnv::new(),
             errors: Vec::new(),
+            using_names: Vec::new(),
         }
     }
 
@@ -313,7 +316,6 @@ impl LinearityChecker {
 
         // Merge back to main environment
         self.env.variables.extend(fn_env.variables);
-        self.env.copy_constraints.extend(fn_env.copy_constraints);
         self.env.resource_traits.extend(fn_env.resource_traits);
 
         if self.errors.is_empty() {
@@ -375,6 +377,21 @@ impl LinearityChecker {
                 if let Some(expr) = &return_stmt.value {
                     self.check_expr_with_env(expr, env)?;
                 }
+                // The function ends here, except that `using` consumes its value
+                for (name, usage) in &env.variables {
+                    if usage.linearity == Linearity::Linear
+                        && usage.usage_count == 0
+                        && usage.first_use.is_none()
+                        && !self.using_names.contains(name)
+                    {
+                        self.errors.push(LinearityError::LinearValueNotConsumed {
+                            name: name.clone(),
+                            span: return_stmt.span.map(|s| SourceSpan {
+                                start: s.start, end: s.end, line: s.line, column: s.column,
+                            }),
+                        });
+                    }
+                }
             }
             HirStmt::Expr(expr) => {
                 self.check_expr_with_env(expr, env)?;
@@ -383,9 +400,11 @@ impl LinearityChecker {
                 // Check init expression
                 self.check_expr_with_env(&using_stmt.init, env)?;
                 env.add_variable(using_stmt.name.clone(), Linearity::Linear);
+                self.using_names.push(using_stmt.name.clone());
                 for stmt in &using_stmt.body.statements {
                     self.check_stmt(stmt, env)?;
                 }
+                self.using_names.pop();
             }
             HirStmt::Continue(_) | HirStmt::Break(_) => {
                 // No linearity implications — just control flow
@@ -451,6 +470,16 @@ impl LinearityChecker {
                 }
                 Ok(())
             }
+            HirExpr::Binary { left, op: HirBinaryOp::And | HirBinaryOp::Or, right, .. } => {
+                self.check_expr_with_env(left, env)?;
+                // The right side runs only sometimes, like the branch of an `if` without an `else`
+                let mut right_env = env.clone();
+                self.check_expr_with_env(right, &mut right_env)?;
+                if !right.always_returns() {
+                    self.merge_optional_branch(right_env, env);
+                }
+                Ok(())
+            }
             HirExpr::Binary { left, op: _, right, .. } => {
                 self.check_expr_with_env(left, env)?;
                 self.check_expr_with_env(right, env)?;
@@ -470,6 +499,16 @@ impl LinearityChecker {
                     let mut else_env = env.clone();
                     self.check_expr_with_env(else_expr, &mut else_env)?;
                     
+                    // Code after the `if` follows only the branches that don't return
+                    if then_branch.always_returns() {
+                        *env = else_env;
+                        return Ok(());
+                    }
+                    if else_expr.always_returns() {
+                        *env = then_env;
+                        return Ok(());
+                    }
+
                     for (name, then_usage) in &then_env.variables {
                         if let Some(else_usage) = else_env.variables.get(name) {
                             if then_usage.linearity == Linearity::Linear || then_usage.linearity == Linearity::Affine {
@@ -486,32 +525,25 @@ impl LinearityChecker {
                             }
                         }
                     }
-                } else {
-                    for (name, then_usage) in &then_env.variables {
-                        if let Some(env_usage) = env.variables.get_mut(name) {
-                             if then_usage.linearity == Linearity::Linear {
-                                if then_usage.usage_count != env_usage.usage_count {
-                                     self.errors.push(LinearityError::BranchUsageMismatch {
-                                        name: name.clone(),
-                                        span: None,
-                                    });
-                                }
-                            }
-                            env_usage.usage_count = env_usage.usage_count.max(then_usage.usage_count);
-                        }
-                    }
+                } else if !then_branch.always_returns() {
+                    self.merge_optional_branch(then_env, env);
                 }
                 Ok(())
             }
-            HirExpr::Match { expr, arms, .. } => {
-                self.check_expr_with_env(expr, env)?;
+            HirExpr::Match { expr: scrutinee, arms, .. } => {
+                self.check_expr_with_env(scrutinee, env)?;
                 
                 let mut max_usages = std::collections::HashMap::new();
                 let mut first_arm_usage = None;
+                let mut returned_env = None;
 
                 for arm in arms {
                     let mut arm_env = env.clone();
                     self.check_expr_with_env(&arm.body, &mut arm_env)?;
+                    if arm.body.always_returns() {
+                        returned_env = Some(arm_env);
+                        continue;
+                    }
                     
                     if first_arm_usage.is_none() {
                         first_arm_usage = Some(arm_env.variables.clone());
@@ -537,6 +569,12 @@ impl LinearityChecker {
                     }
                 }
                 
+                // When every arm returns, nothing runs after the match
+                if let (true, Some(returned_env)) = (expr.always_returns(), returned_env) {
+                    *env = returned_env;
+                    return Ok(());
+                }
+
                 for (name, max_usage) in max_usages {
                     if let Some(env_usage) = env.variables.get_mut(&name) {
                         env_usage.usage_count = env_usage.usage_count.max(max_usage);
@@ -564,6 +602,12 @@ impl LinearityChecker {
                 
                 Ok(())
             }
+            HirExpr::Array { elements, .. } => {
+                for element in elements {
+                    self.check_expr_with_env(element, env)?;
+                }
+                Ok(())
+            }
             HirExpr::Index { base, index, .. } => {
                 self.check_expr_with_env(base, env)?;
                 self.check_expr_with_env(index, env)?;
@@ -585,6 +629,18 @@ impl LinearityChecker {
                 self.check_expr_with_env(condition, env)?;
                 self.check_block(body, env)?;
                 Ok(())
+            }
+        }
+    }
+
+    /// Combine the usage before a branch that may not run with the usage at its end.
+    fn merge_optional_branch(&mut self, branch: LinearityEnv, env: &mut LinearityEnv) {
+        for (name, branch_usage) in &branch.variables {
+            if let Some(env_usage) = env.variables.get_mut(name) {
+                if branch_usage.linearity == Linearity::Linear && branch_usage.usage_count != env_usage.usage_count {
+                    self.errors.push(LinearityError::BranchUsageMismatch { name: name.clone(), span: None });
+                }
+                env_usage.usage_count = env_usage.usage_count.max(branch_usage.usage_count);
             }
         }
     }

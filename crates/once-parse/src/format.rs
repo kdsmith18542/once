@@ -193,8 +193,17 @@ fn format_block(block: &Block, depth: usize, inline: bool, out: &mut String) {
         }
     }
     out.push_str("{\n");
-    for stmt in &block.statements {
-        format_stmt(stmt, depth + 1, out);
+    for (i, stmt) in block.statements.iter().enumerate() {
+        let mut text = String::new();
+        format_stmt(stmt, depth + 1, &mut text);
+        // Without the semicolon, the array literal or minus would continue the statement before it
+        if i > 0
+            && matches!(block.statements[i - 1], Stmt::Expr(_))
+            && text.trim_start().starts_with(['[', '-'])
+        {
+            out.insert(out.len() - 1, ';');
+        }
+        out.push_str(&text);
         out.push('\n');
     }
     out.push_str(&format!("{}}}", indent(depth)));
@@ -343,6 +352,14 @@ fn format_expr(expr: &Expr, depth: usize, _inline: bool, out: &mut String) {
             format_expr(condition, depth, true, out);
             out.push(' ');
             format_block(body, depth, false, out);
+        }
+        Expr::Array { elements, .. } => {
+            out.push('[');
+            for (i, element) in elements.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                format_expr(element, depth, true, out);
+            }
+            out.push(']');
         }
         Expr::Index { base, index, .. } => {
             format_expr(base, depth, true, out);

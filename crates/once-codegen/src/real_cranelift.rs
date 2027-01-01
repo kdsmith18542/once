@@ -26,7 +26,8 @@ const ARRAY_HEADER_SIZE: i32 = 16;
 /// What an executable can import: the library that `once` links to each program, which is in
 /// `once-cli/program-runtime`, and the C library.
 const PROGRAM_RUNTIME: &[&str] = &[
-    "print", "once_show_int", "once_show_float", "once_show_bool", "once_runtime_load_length", "malloc", "free",
+    "print", "once_show_int", "once_show_float", "once_show_bool", "once_join_text", "once_same_text",
+    "once_runtime_load_length", "malloc", "free",
 ];
 
 /// Code generation errors for the real Cranelift backend.
@@ -255,7 +256,7 @@ impl RealCraneliftCodegen {
             | "once_runtime_capture_error_context" => (&[types::I64], &[types::I64]),
             "free" => (&[types::I64], &[]),
             "once_runtime_create_group" => (&[], &[types::I64]),
-            "once_runtime_send" | "once_runtime_spawn" => (&[types::I64; 2], &[types::I64]),
+            "once_join_text" | "once_same_text" | "once_runtime_send" | "once_runtime_spawn" => (&[types::I64; 2], &[types::I64]),
             "once_runtime_spawn_in_group" => (&[types::I64; 3], &[types::I64]),
             _ => return Err(RealCodegenError::UnsupportedOp(format!("Unknown function: {}", name))),
         };
@@ -464,6 +465,28 @@ impl RealCraneliftCodegen {
         };
         let cmp = builder.ins().icmp(condition, lhs, rhs);
         builder.ins().uextend(types::I64, cmp)
+    }
+
+    /// Operations on text: joining, and comparing the characters.
+    fn text_binop(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        op: &MirBinOp,
+        lhs: Value,
+        rhs: Value,
+    ) -> Result<Value, RealCodegenError> {
+        let name = match op {
+            MirBinOp::Add => "once_join_text",
+            MirBinOp::Eq | MirBinOp::Ne => "once_same_text",
+            _ => return Err(RealCodegenError::UnsupportedOp(format!("{:?} on Str values", op))),
+        };
+        let func_ref = self.import(builder, name)?;
+        let call = builder.ins().call(func_ref, &[lhs, rhs]);
+        let result = builder.func.dfg.first_result(call);
+        Ok(match op {
+            MirBinOp::Ne => builder.ins().bxor_imm(result, 1),
+            _ => result,
+        })
     }
 
     /// Floating-point operations, which follow IEEE 754.
@@ -796,8 +819,11 @@ impl RealCraneliftCodegen {
                 })?;
                 let lhs = builder.use_var(left_var);
                 let rhs = builder.use_var(right_var);
+                let is_text = [left, right].into_iter().any(|operand| *value_type(operand) == HirType::Str);
                 let result = if *value_type(left) == HirType::Float {
                     Self::float_binop(builder, op, lhs, rhs)?
+                } else if is_text {
+                    self.text_binop(builder, op, lhs, rhs)?
                 } else {
                     Self::int_binop(builder, op, lhs, rhs)
                 };
@@ -828,6 +854,37 @@ impl RealCraneliftCodegen {
                 let result_val = builder.use_var(result_var);
                 let func_ref = self.import(builder, "once_runtime_capture_error_context")?;
                 let _call_inst = builder.ins().call(func_ref, &[result_val]);
+                Ok(())
+            }
+            MirOp::MakeArray { elements, dest } => {
+                let size = i64::from(ARRAY_HEADER_SIZE) + 8 * elements.len() as i64;
+                let size = builder.ins().iconst(types::I64, size);
+                let func_ref = self.import(builder, "malloc")?;
+                let call_inst = builder.ins().call(func_ref, &[size]);
+                let array = builder.func.dfg.first_result(call_inst);
+                // Out of memory
+                builder.ins().trapz(array, ir::TrapCode::HeapOutOfBounds);
+
+                let flags = ir::MemFlags::trusted();
+                let zero = builder.ins().iconst(types::I64, 0);
+                builder.ins().store(flags, zero, array, 0);
+                let length = builder.ins().iconst(types::I64, elements.len() as i64);
+                builder.ins().store(flags, length, array, 8);
+                for (i, element) in elements.iter().enumerate() {
+                    let var = *var_map.get(element).ok_or_else(|| {
+                        RealCodegenError::UnsupportedOp(format!("Array element not found: {:?}", element))
+                    })?;
+                    let value = builder.use_var(var);
+                    let offset = i32::try_from(i)
+                        .ok()
+                        .and_then(|i| i.checked_mul(8)?.checked_add(ARRAY_HEADER_SIZE))
+                        .ok_or_else(|| RealCodegenError::UnsupportedOp("Array literal is too long".to_string()))?;
+                    builder.ins().store(flags, value, array, offset);
+                }
+
+                let dest_var = get_or_create_var(var_map, next_var_idx, dest);
+                declare_var(builder, declared_vars, dest_var, dest);
+                builder.def_var(dest_var, array);
                 Ok(())
             }
             MirOp::LoadLength { base, dest } => {

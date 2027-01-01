@@ -139,6 +139,9 @@ impl MirEvaluator {
                     // For a simple interpreter without real arrays, store 0
                     memory.insert(dest.clone(), MirValue::Int(0));
                 }
+                MirOp::MakeArray { .. } => {
+                    return Err(MirEvalError::EvalError("arrays aren't supported in test evaluation".to_string()));
+                }
                 MirOp::Drop { .. }
                 | MirOp::FreeRegion { .. }
                 | MirOp::Allocate { .. }
@@ -200,6 +203,12 @@ impl MirEvaluator {
                 MirBinOp::Le => Ok(MirValue::Bool(a <= b)),
                 MirBinOp::Gt => Ok(MirValue::Bool(a > b)),
                 MirBinOp::Ge => Ok(MirValue::Bool(a >= b)),
+                _ => Ok(MirValue::Bool(false)),
+            },
+            (MirValue::String(a), MirValue::String(b)) => match op {
+                MirBinOp::Add => Ok(MirValue::String(format!("{a}{b}"))),
+                MirBinOp::Eq => Ok(MirValue::Bool(a == b)),
+                MirBinOp::Ne => Ok(MirValue::Bool(a != b)),
                 _ => Ok(MirValue::Bool(false)),
             },
             _ => Ok(MirValue::Bool(false)),
