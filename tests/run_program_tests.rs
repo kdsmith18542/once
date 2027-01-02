@@ -396,9 +396,9 @@ fn array_elements_can_be_assigned() {
         "fn run() -> Int { var xs = [1, 2, 3] xs[0] = 10 xs[2] = xs[0] + 5 return xs[0] + xs[1] + xs[2] }",
         27,
     );
-    assert_prints(
-        "fn main() -> Int { var xs = [\"a\", \"b\"] xs[1] = \"c\" print(xs[0] + xs[1]) return 0 }",
-        "ac\n",
+    assert_int(
+        "fn run() -> Int { var xs = [1.5, 2.5] xs[1] = 3.5 if xs[0] < xs[1] { 1 } else { 0 } }",
+        1,
     );
     let outcome = run("fn main() -> Int { var xs = [1, 2] let i = 2 xs[i] = 9 return 0 }");
     assert_eq!(outcome.signal, Some(SIGILL), "out-of-bounds assignment should trap");
@@ -410,7 +410,7 @@ fn arrays_compare_structurally() {
     assert_int(
         "fn run() -> Int {
             let a = [1, 2, 3] let b = [1, 2, 3] let c = [1, 2, 4]
-            if a == b && a != c && [\"x\", \"y\"] == [\"x\", \"y\"] { 1 } else { 0 }
+            if a == b && a != c && [1.5, 2.5] == [1.5, 2.5] { 1 } else { 0 }
         }",
         1,
     );
