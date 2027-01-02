@@ -402,6 +402,15 @@ pub mod ai {
 
     impl HttpAiSolver {
         fn call_api(&self, prompt: &str) -> Result<String, BuildError> {
+            let endpoint = reqwest::Url::parse(&self.endpoint)
+                .map_err(|e| BuildError::BuildError(format!("Invalid LLM endpoint URL: {}", e)))?;
+            if endpoint.scheme() != "https" {
+                return Err(BuildError::BuildError(
+                    "LLM endpoint must use https:// so prompts and API keys are not sent in cleartext"
+                        .to_string(),
+                ));
+            }
+
             let body = serde_json::json!({
                 "model": self.model,
                 "messages": [{"role": "user", "content": prompt}],
@@ -416,7 +425,7 @@ pub mod ai {
 
             let mut last_error = None;
             for attempt in 0..3 {
-                let mut req = client.post(&self.endpoint)
+                let mut req = client.post(endpoint.clone())
                     .header("Content-Type", "application/json")
                     .json(&body);
 

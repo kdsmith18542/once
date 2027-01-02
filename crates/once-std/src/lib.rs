@@ -1558,6 +1558,13 @@ pub fn read_line() -> std::result::Result<String, StdError> {
 /// Memory utilities
 pub mod memory {
     use super::*;
+    use std::collections::HashMap;
+    use std::sync::{Mutex, OnceLock};
+
+    fn layouts() -> &'static Mutex<HashMap<usize, std::alloc::Layout>> {
+        static LAYOUTS: OnceLock<Mutex<HashMap<usize, std::alloc::Layout>>> = OnceLock::new();
+        LAYOUTS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
     
     /// Allocate memory with size and alignment
     pub fn allocate(size: usize, alignment: usize) -> std::result::Result<*mut u8, StdError> {
@@ -1574,6 +1581,7 @@ pub mod memory {
             if ptr.is_null() {
                 return Err(StdError::MemoryError("Allocation failed".to_string()));
             }
+            layouts().lock().unwrap().insert(ptr as usize, layout);
             Ok(ptr)
         }
     }
@@ -1583,15 +1591,14 @@ pub mod memory {
         if ptr.is_null() {
             return Ok(());
         }
-        
-        // Note: In a real implementation, we'd need to track the layout
-        // For now, we'll use a simple approach
+        let layout = layouts()
+            .lock()
+            .unwrap()
+            .remove(&(ptr as usize))
+            .ok_or_else(|| StdError::MemoryError("Pointer was not allocated by once_std::memory".to_string()))?;
         unsafe {
-            // This is unsafe and not recommended for production
-            // In a real implementation, we'd need to track allocation metadata
-            std::alloc::dealloc(ptr, std::alloc::Layout::new::<u8>());
+            std::alloc::dealloc(ptr, layout);
         }
-        
         Ok(())
     }
     
