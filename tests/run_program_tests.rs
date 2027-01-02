@@ -406,6 +406,17 @@ fn array_elements_can_be_assigned() {
 }
 
 #[test]
+fn arrays_compare_structurally() {
+    assert_int(
+        "fn run() -> Int {
+            let a = [1, 2, 3] let b = [1, 2, 3] let c = [1, 2, 4]
+            if a == b && a != c && [\"x\", \"y\"] == [\"x\", \"y\"] { 1 } else { 0 }
+        }",
+        1,
+    );
+}
+
+#[test]
 fn assigning_array_elements_requires_a_mutable_array() {
     assert_rejected(
         "fn main() -> Int { let xs = [1, 2] xs[0] = 3 return 0 }",

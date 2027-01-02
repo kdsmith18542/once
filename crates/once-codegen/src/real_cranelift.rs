@@ -27,7 +27,8 @@ const ARRAY_HEADER_SIZE: i32 = 16;
 /// `once-cli/program-runtime`, and the C library.
 const PROGRAM_RUNTIME: &[&str] = &[
     "print", "once_show_int", "once_show_float", "once_show_bool", "once_join_text", "once_same_text",
-    "once_compare_text", "once_runtime_load_length", "malloc", "free",
+    "once_compare_text", "once_runtime_load_length", "once_same_array_int", "once_same_array_float",
+    "once_same_array_text", "malloc", "free",
 ];
 
 /// Code generation errors for the real Cranelift backend.
@@ -256,7 +257,9 @@ impl RealCraneliftCodegen {
             | "once_runtime_capture_error_context" => (&[types::I64], &[types::I64]),
             "free" => (&[types::I64], &[]),
             "once_runtime_create_group" => (&[], &[types::I64]),
-            "once_join_text" | "once_same_text" | "once_compare_text" | "once_runtime_send" | "once_runtime_spawn" => (&[types::I64; 2], &[types::I64]),
+            "once_join_text" | "once_same_text" | "once_compare_text"
+            | "once_same_array_int" | "once_same_array_float" | "once_same_array_text"
+            | "once_runtime_send" | "once_runtime_spawn" => (&[types::I64; 2], &[types::I64]),
             "once_runtime_spawn_in_group" => (&[types::I64; 3], &[types::I64]),
             _ => return Err(RealCodegenError::UnsupportedOp(format!("Unknown function: {}", name))),
         };
@@ -502,6 +505,35 @@ impl RealCraneliftCodegen {
             }
             _ => unreachable!(),
         }
+    }
+
+    /// Structural equality for arrays, chosen by element type.
+    fn array_binop(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        op: &MirBinOp,
+        array_type: &HirType,
+        lhs: Value,
+        rhs: Value,
+    ) -> Result<Value, RealCodegenError> {
+        let HirType::Array(element, _) = array_type else {
+            return Err(RealCodegenError::UnsupportedOp(format!("{:?} on non-array values", op)));
+        };
+        let name = match op {
+            MirBinOp::Eq | MirBinOp::Ne => match element.as_ref() {
+                HirType::Float => "once_same_array_float",
+                HirType::Str => "once_same_array_text",
+                _ => "once_same_array_int",
+            },
+            _ => return Err(RealCodegenError::UnsupportedOp(format!("{:?} on array values", op))),
+        };
+        let func_ref = self.import(builder, name)?;
+        let call = builder.ins().call(func_ref, &[lhs, rhs]);
+        let result = builder.func.dfg.first_result(call);
+        Ok(match op {
+            MirBinOp::Ne => builder.ins().bxor_imm(result, 1),
+            _ => result,
+        })
     }
 
     /// Floating-point operations, which follow IEEE 754.
@@ -858,8 +890,11 @@ impl RealCraneliftCodegen {
                 })?;
                 let lhs = builder.use_var(left_var);
                 let rhs = builder.use_var(right_var);
+                let left_type = value_type(left);
                 let is_text = [left, right].into_iter().any(|operand| *value_type(operand) == HirType::Str);
-                let result = if *value_type(left) == HirType::Float {
+                let result = if matches!(left_type, HirType::Array(..)) {
+                    self.array_binop(builder, op, left_type, lhs, rhs)?
+                } else if *left_type == HirType::Float {
                     Self::float_binop(builder, op, lhs, rhs)?
                 } else if is_text {
                     self.text_binop(builder, op, lhs, rhs)?

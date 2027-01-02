@@ -353,7 +353,6 @@ fn operators_reject_types_they_do_not_work_on() {
         ("\"a\" - \"b\"", "`-` doesn't work on Str values"),
         ("true + true", "`+` doesn't work on Bool values"),
         ("[1] + [2]", "`+` doesn't work on [Int; 1] values"),
-        ("[1] == [1]", "`==` doesn't work on [Int; 1] values"),
     ] {
         assert_fails(&run(&format!("fn main() -> Unit {{ let x = {expr} }}")), message);
     }
@@ -552,6 +551,19 @@ fn match_arms_can_return_without_braces() {
         print(show(classify(0)) + " " + show(classify(1)) + " " + show(classify(2)))
     }"#);
     assert_runs(&output, "10 20 30\n", 0);
+}
+
+#[test]
+fn arrays_compare_structurally() {
+    let output = run(r#"fn main() -> Unit {
+        var xs = [1, 2, 3]
+        print(show(xs == [1, 2, 3]) + " " + show(xs != [1, 2, 3]))
+        print(show(xs == [1, 2, 4]) + " " + show(xs != [1, 2, 4]))
+        var texts = ["a", "b"]
+        print(show(texts == ["a", "b"]) + " " + show(texts == ["a", "c"]))
+        print(show([1.5, 2.5] == [1.5, 2.5]) + " " + show([1.5] != [2.5]))
+    }"#);
+    assert_runs(&output, "true false\nfalse true\ntrue false\ntrue true\n", 0);
 }
 
 // Verified goals
