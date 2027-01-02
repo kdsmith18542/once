@@ -10,7 +10,7 @@ Once is an experiment in early development. The front end covers much of the gra
 - The exit code is the value of `main`, or 0 when `main` returns `Unit`. `main` takes no parameters.
 - `return` leaves a function from anywhere in its body.
 - `&&` and `||` evaluate the right side only when the left side doesn't decide the result.
-- `+` joins two strings, and `==` and `!=` compare strings by their characters.
+- `+` joins two strings, and `==`, `!=`, `<`, `<=`, `>`, `>=` compare strings by their characters.
 - `[1, 2, 3]` makes an array. Its type is `[Int; 3]`, and arrays of different lengths have different types.
 - Array reads are checked at run time, and an index outside the array stops the program.
 - `once parse`, `hir`, `typecheck`, `effects`, `linearity`, `regions` and `mir` show the result of each compiler stage.
@@ -25,7 +25,6 @@ Of the files in [`examples`](../examples), `hello_world.onc`, `simple_async.onc`
 Language and code generation:
 
 - Array elements and struct fields can't be assigned to. Arrays can't be compared, joined or shown.
-- Strings can't be ordered with `<` or `>`.
 - `return` is a statement, so a `match` arm needs braces around it: `0 => { return 1 }`.
 - `+`, `-`, `*` and `/` don't work on values of a type parameter. `+`, `==` and `!=` need an operand whose type is known, so a parameter may need a type annotation.
 - A `match` on numbers or strings isn't checked for missing cases unless every arm returns.

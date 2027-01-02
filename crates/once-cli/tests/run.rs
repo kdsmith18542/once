@@ -351,7 +351,6 @@ fn operators_reject_types_they_do_not_work_on() {
     for (expr, message) in [
         ("\"a\" + 1", "Cannot unify types: Str and Int"),
         ("\"a\" - \"b\"", "`-` doesn't work on Str values"),
-        ("\"a\" < \"b\"", "`<` doesn't work on Str values"),
         ("true + true", "`+` doesn't work on Bool values"),
         ("[1] + [2]", "`+` doesn't work on [Int; 1] values"),
         ("[1] == [1]", "`==` doesn't work on [Int; 1] values"),
@@ -510,6 +509,19 @@ fn fix_inserts_consume_inside_the_right_function() {
     // The fixed file parses and passes the linearity stage.
     let check = once(&dir.0, &["linearity", "--input", "main.onc"]);
     assert_eq!(check.status.code(), Some(0), "{}", text(&check.stdout));
+}
+
+#[test]
+fn strings_can_be_ordered() {
+    let output = run(r#"fn main() -> Unit {
+        print(show("a" < "b"))
+        print(show("ab" < "abc"))
+        print(show("abc" > "ab"))
+        print(show("b" <= "b"))
+        print(show("a" >= "b"))
+        print(show("" < "a"))
+    }"#);
+    assert_runs(&output, "true\ntrue\ntrue\ntrue\nfalse\ntrue\n", 0);
 }
 
 // Verified goals

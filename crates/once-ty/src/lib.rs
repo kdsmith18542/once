@@ -573,10 +573,10 @@ fn unsupported_operator(operator: &HirBinaryOp, ty: &Type) -> Option<&'static st
         HirBinaryOp::Div => ("/", is_number),
         HirBinaryOp::Eq => ("==", !is_array),
         HirBinaryOp::Ne => ("!=", !is_array),
-        HirBinaryOp::Lt => ("<", !is_array && !is_text),
-        HirBinaryOp::Le => ("<=", !is_array && !is_text),
-        HirBinaryOp::Gt => (">", !is_array && !is_text),
-        HirBinaryOp::Ge => (">=", !is_array && !is_text),
+        HirBinaryOp::Lt => ("<", (is_number || is_text) && !is_array),
+        HirBinaryOp::Le => ("<=", (is_number || is_text) && !is_array),
+        HirBinaryOp::Gt => (">", (is_number || is_text) && !is_array),
+        HirBinaryOp::Ge => (">=", (is_number || is_text) && !is_array),
         // These have one operand type, which unification checks
         HirBinaryOp::Rem | HirBinaryOp::And | HirBinaryOp::Or | HirBinaryOp::Assign => return None,
     };

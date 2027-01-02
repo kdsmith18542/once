@@ -27,7 +27,7 @@ const ARRAY_HEADER_SIZE: i32 = 16;
 /// `once-cli/program-runtime`, and the C library.
 const PROGRAM_RUNTIME: &[&str] = &[
     "print", "once_show_int", "once_show_float", "once_show_bool", "once_join_text", "once_same_text",
-    "once_runtime_load_length", "malloc", "free",
+    "once_compare_text", "once_runtime_load_length", "malloc", "free",
 ];
 
 /// Code generation errors for the real Cranelift backend.
@@ -256,7 +256,7 @@ impl RealCraneliftCodegen {
             | "once_runtime_capture_error_context" => (&[types::I64], &[types::I64]),
             "free" => (&[types::I64], &[]),
             "once_runtime_create_group" => (&[], &[types::I64]),
-            "once_join_text" | "once_same_text" | "once_runtime_send" | "once_runtime_spawn" => (&[types::I64; 2], &[types::I64]),
+            "once_join_text" | "once_same_text" | "once_compare_text" | "once_runtime_send" | "once_runtime_spawn" => (&[types::I64; 2], &[types::I64]),
             "once_runtime_spawn_in_group" => (&[types::I64; 3], &[types::I64]),
             _ => return Err(RealCodegenError::UnsupportedOp(format!("Unknown function: {}", name))),
         };
@@ -467,7 +467,7 @@ impl RealCraneliftCodegen {
         builder.ins().uextend(types::I64, cmp)
     }
 
-    /// Operations on text: joining, and comparing the characters.
+    /// Operations on text: joining and comparing characters.
     fn text_binop(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -478,15 +478,30 @@ impl RealCraneliftCodegen {
         let name = match op {
             MirBinOp::Add => "once_join_text",
             MirBinOp::Eq | MirBinOp::Ne => "once_same_text",
+            MirBinOp::Lt | MirBinOp::Le | MirBinOp::Gt | MirBinOp::Ge => "once_compare_text",
             _ => return Err(RealCodegenError::UnsupportedOp(format!("{:?} on Str values", op))),
         };
         let func_ref = self.import(builder, name)?;
         let call = builder.ins().call(func_ref, &[lhs, rhs]);
         let result = builder.func.dfg.first_result(call);
-        Ok(match op {
-            MirBinOp::Ne => builder.ins().bxor_imm(result, 1),
-            _ => result,
-        })
+        match op {
+            MirBinOp::Add => Ok(result),
+            MirBinOp::Eq => Ok(result),
+            MirBinOp::Ne => Ok(builder.ins().bxor_imm(result, 1)),
+            MirBinOp::Lt | MirBinOp::Le | MirBinOp::Gt | MirBinOp::Ge => {
+                let condition = match op {
+                    MirBinOp::Lt => IntCC::SignedLessThan,
+                    MirBinOp::Le => IntCC::SignedLessThanOrEqual,
+                    MirBinOp::Gt => IntCC::SignedGreaterThan,
+                    MirBinOp::Ge => IntCC::SignedGreaterThanOrEqual,
+                    _ => unreachable!(),
+                };
+                let zero = builder.ins().iconst(types::I64, 0);
+                let cmp = builder.ins().icmp(condition, result, zero);
+                Ok(builder.ins().uextend(types::I64, cmp))
+            }
+            _ => unreachable!(),
+        }
     }
 
     /// Floating-point operations, which follow IEEE 754.
