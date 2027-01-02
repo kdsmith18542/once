@@ -445,21 +445,23 @@ fn test_memory_zero_size_allocate() {
 
 #[test]
 fn test_memory_copy() {
-    let src = once_std::memory::allocate(8, 1).expect("allocate src should succeed");
-    let dst = once_std::memory::allocate(8, 1).expect("allocate dst should succeed");
+    let src = std::ptr::NonNull::new(once_std::memory::allocate(8, 1).expect("allocate src should succeed"))
+        .expect("src should not be null");
+    let dst = std::ptr::NonNull::new(once_std::memory::allocate(8, 1).expect("allocate dst should succeed"))
+        .expect("dst should not be null");
 
     unsafe {
-        std::ptr::write_bytes(src, 0xAB, 8);
+        std::ptr::write_bytes(src.as_ptr(), 0xAB, 8);
     }
 
-    once_std::memory::copy(src, dst, 8).expect("copy should succeed");
+    once_std::memory::copy(src.as_ptr(), dst.as_ptr(), 8).expect("copy should succeed");
 
     unsafe {
-        assert_eq!(std::ptr::read(dst), 0xAB);
+        assert_eq!(std::ptr::read(dst.as_ptr()), 0xAB);
     }
 
-    once_std::memory::free(src).expect("free src should succeed");
-    once_std::memory::free(dst).expect("free dst should succeed");
+    once_std::memory::free(src.as_ptr()).expect("free src should succeed");
+    once_std::memory::free(dst.as_ptr()).expect("free dst should succeed");
 }
 
 // ============================================================================

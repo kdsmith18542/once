@@ -206,7 +206,7 @@ enum GoalAction {
         candidate: Option<PathBuf>,
         /// Synthesis solver when no --candidate is given: `stub`
         /// (explicit placeholder, loud warning) or `http`
-        /// (OpenAI-compatible endpoint from --endpoint / $ONCE_LLM_ENDPOINT)
+        /// (HTTPS OpenAI-compatible endpoint from --endpoint / $ONCE_LLM_ENDPOINT)
         #[arg(long, default_value = "stub")]
         solver: String,
         /// LLM endpoint for --solver http (default: $ONCE_LLM_ENDPOINT)

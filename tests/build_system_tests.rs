@@ -4,8 +4,19 @@
 //! system producing reproducible outputs without invoking Cargo.
 
 use once_build::{BuildConfig, BuildTool, BuildTarget, BuildType, BuildStore, BuildStatus};
+use once_build::ai::{AiSolver, HttpAiSolver};
 use std::fs;
 use std::path::PathBuf;
+
+#[test]
+fn test_http_ai_solver_requires_https() {
+    let solver = HttpAiSolver::new("http://example.com/v1/chat".to_string(), "model".to_string())
+        .with_api_key("secret".to_string());
+    let error = solver
+        .synthesize("f", &[], "Int", &[])
+        .expect_err("plain http endpoint must be rejected");
+    assert!(error.to_string().contains("https://"), "{error}");
+}
 
 /// BuildStore computes identical hashes for identical inputs.
 #[test]
