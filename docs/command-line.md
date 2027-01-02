@@ -48,7 +48,7 @@ Each takes `--input FILE`.
 | Command | What it does |
 | --- | --- |
 | `once fmt FILE [--check]` | format the file, keeping expression grouping and visibility; removes comments. `--check` exits 1 without writing when changes are needed |
-| `once fix FILE` | insert missing `consume` calls |
+| `once fix FILE` | insert `consume(name);` for unconsumed linear values inside the declaring function; leaves reuse and other issues for manual review |
 | `once goal eject NAME --file FILE [--candidate FILE] [--solver stub\|http]` | verify a candidate (or synthesized implementation) against the goal contract and examples, then write `*.ejected.onc`; a failed check writes nothing |
 
 ## Editors

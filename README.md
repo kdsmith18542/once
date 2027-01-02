@@ -77,7 +77,7 @@ See [`examples/goal_factorial`](examples/goal_factorial/) for a candidate that p
 - Most of the language isn't usable yet; only small programs compile and run.
 - The safety checks are incomplete. [Status](docs/status.md#known-limits) lists the gaps, and compiled programs shouldn't be trusted with untrusted input.
 - Regions are inferred, but compiled programs don't allocate or free memory with them yet.
-- `once fmt` and `once fix` overwrite the file; `fmt` removes comments (it keeps expression grouping and visibility). Don't use them on files whose comments you want to keep.
+- `once fmt` and `once fix` overwrite the file; `fmt` removes comments (it keeps expression grouping and visibility), and `fix` only inserts `consume(name);` for unconsumed linear values. Don't use them on files whose comments you want to keep.
 - WebAssembly component output is not implemented; `once-wasm` only models capability interfaces and contracts.
 - The actors, optimizer, linker, lockfile and standard library crates are not used by the `once` command yet.
 - CI runs on hosted runners. The Apple silicon job runs nightly rather than on every pull request.

@@ -117,6 +117,8 @@ pub struct UsageInfo {
     pub usage_count: usize,
     pub first_use: Option<Span>,
     pub last_use: Option<Span>,
+    /// Set once the value is passed to `consume`, `close` or `drop`.
+    pub consumed: bool,
 }
 
 /// Closure capture information
@@ -161,11 +163,24 @@ impl LinearityEnv {
             usage_count: 0,
             first_use: None,
             last_use: None,
+            consumed: false,
         });
     }
 
     pub fn use_variable(&mut self, name: &str, span: Span) -> Result<(), LinearityError> {
         if let Some(usage) = self.variables.get_mut(name) {
+            let source_span = SourceSpan { start: span.start, end: span.end, line: span.line, column: span.column };
+            match usage.linearity {
+                Linearity::Linear | Linearity::Affine => {
+                    if usage.consumed {
+                        return Err(LinearityError::LinearValueReused {
+                            name: name.to_string(),
+                            span: Some(source_span),
+                        });
+                    }
+                }
+                Linearity::NonLinear => {}
+            }
             usage.usage_count += 1;
             if usage.first_use.is_none() {
                 usage.first_use = Some(span);
@@ -173,19 +188,11 @@ impl LinearityEnv {
             usage.last_use = Some(span);
 
             match usage.linearity {
-                Linearity::Linear => {
+                Linearity::Linear | Linearity::Affine => {
                     if usage.usage_count > 1 {
                         return Err(LinearityError::LinearValueReused {
                             name: name.to_string(),
-                            span: Some(SourceSpan { start: span.start, end: span.end, line: span.line, column: span.column }),
-                        });
-                    }
-                }
-                Linearity::Affine => {
-                    if usage.usage_count > 1 {
-                        return Err(LinearityError::LinearValueReused {
-                            name: name.to_string(),
-                            span: Some(SourceSpan { start: span.start, end: span.end, line: span.line, column: span.column }),
+                            span: Some(source_span),
                         });
                     }
                 }
@@ -201,7 +208,14 @@ impl LinearityEnv {
         if let Some(usage) = self.variables.get_mut(name) {
             match usage.linearity {
                 Linearity::Linear | Linearity::Affine => {
+                    if usage.consumed {
+                        return Err(LinearityError::LinearValueReused {
+                            name: name.to_string(),
+                            span: None,
+                        });
+                    }
                     // Mark as consumed
+                    usage.consumed = true;
                     usage.usage_count = 0;
                 }
                 Linearity::NonLinear => {
@@ -359,19 +373,31 @@ impl LinearityChecker {
                 // Check the value expression
                 self.check_expr_with_env(&let_stmt.value, env)?;
                 
-                // Determine linearity
-                let linearity = if let Some(ty) = &let_stmt.type_annotation {
-                    match ty {
+                // Determine linearity. An unannotated alias of a linear value
+                // stays linear so reuse through the new name is rejected.
+                let (linearity, source_first_use) = if let Some(ty) = &let_stmt.type_annotation {
+                    let linearity = match ty {
                         HirType::Linear(_) => Linearity::Linear,
                         HirType::Affine(_) => Linearity::Affine,
                         _ => Linearity::NonLinear,
+                    };
+                    (linearity, None)
+                } else if let HirExpr::Ident(source, _) = &let_stmt.value {
+                    match env.variables.get(source) {
+                        Some(usage) => (usage.linearity.clone(), usage.first_use),
+                        None => (Linearity::NonLinear, None),
                     }
                 } else {
-                    Linearity::NonLinear
+                    (Linearity::NonLinear, None)
                 };
 
-                // Add variable to environment
+                // Add variable to environment.
                 env.add_variable(let_stmt.name.clone(), linearity);
+                // The binding itself already used the source resource; count the
+                // alias as touched so an unused alias is not reported as leaked.
+                if let (Some(first_use), Some(usage)) = (source_first_use, env.variables.get_mut(&let_stmt.name)) {
+                    usage.first_use = Some(first_use);
+                }
             }
             HirStmt::Return(return_stmt) => {
                 if let Some(expr) = &return_stmt.value {
@@ -512,7 +538,7 @@ impl LinearityChecker {
                     for (name, then_usage) in &then_env.variables {
                         if let Some(else_usage) = else_env.variables.get(name) {
                             if then_usage.linearity == Linearity::Linear || then_usage.linearity == Linearity::Affine {
-                                if then_usage.usage_count != else_usage.usage_count {
+                                if usage_state_differs(then_usage, else_usage) {
                                     self.errors.push(LinearityError::BranchUsageMismatch {
                                         name: name.clone(),
                                         span: None,
@@ -521,7 +547,8 @@ impl LinearityChecker {
                             }
 
                             if let Some(env_usage) = env.variables.get_mut(name) {
-                                env_usage.usage_count = then_usage.usage_count.max(else_usage.usage_count);
+                                merge_usage(env_usage, then_usage);
+                                merge_usage(env_usage, else_usage);
                             }
                         }
                     }
@@ -552,7 +579,7 @@ impl LinearityChecker {
                         for (name, arm_usage) in &arm_env.variables {
                             if let Some(first_usage) = first_arm_usage.as_ref().unwrap().get(name) {
                                 if arm_usage.linearity == Linearity::Linear || arm_usage.linearity == Linearity::Affine {
-                                    if arm_usage.usage_count != first_usage.usage_count {
+                                    if usage_state_differs(arm_usage, first_usage) {
                                         self.errors.push(LinearityError::BranchUsageMismatch {
                                             name: name.clone(),
                                             span: None,
@@ -564,8 +591,7 @@ impl LinearityChecker {
                     }
 
                     for (name, arm_usage) in &arm_env.variables {
-                        let current_max = max_usages.get(name).cloned().unwrap_or(0);
-                        max_usages.insert(name.clone(), current_max.max(arm_usage.usage_count));
+                        max_usages.insert(name.clone(), arm_usage.clone());
                     }
                 }
                 
@@ -575,9 +601,9 @@ impl LinearityChecker {
                     return Ok(());
                 }
 
-                for (name, max_usage) in max_usages {
+                for (name, arm_usage) in max_usages {
                     if let Some(env_usage) = env.variables.get_mut(&name) {
-                        env_usage.usage_count = env_usage.usage_count.max(max_usage);
+                        merge_usage(env_usage, &arm_usage);
                     }
                 }
                 
@@ -588,17 +614,7 @@ impl LinearityChecker {
                 
                 let mut body_env = env.clone();
                 self.check_block(body, &mut body_env)?;
-                
-                for (name, body_usage) in &body_env.variables {
-                    if let Some(env_usage) = env.variables.get_mut(name) {
-                        if body_usage.usage_count > env_usage.usage_count && (env_usage.linearity == Linearity::Linear || env_usage.linearity == Linearity::Affine) {
-                            self.errors.push(LinearityError::ClosureCaptureViolation(
-                                format!("Linear variable '{}' cannot be used inside a for loop", name)
-                            ));
-                        }
-                        env_usage.usage_count = env_usage.usage_count.max(body_usage.usage_count);
-                    }
-                }
+                self.check_loop_usage(&body_env, env, "for")?;
                 
                 Ok(())
             }
@@ -626,8 +642,10 @@ impl LinearityChecker {
                 self.check_expr_with_env(base, env)
             }
             HirExpr::While { condition, body, .. } => {
-                self.check_expr_with_env(condition, env)?;
-                self.check_block(body, env)?;
+                let mut loop_env = env.clone();
+                self.check_expr_with_env(condition, &mut loop_env)?;
+                self.check_block(body, &mut loop_env)?;
+                self.check_loop_usage(&loop_env, env, "while")?;
                 Ok(())
             }
         }
@@ -637,12 +655,37 @@ impl LinearityChecker {
     fn merge_optional_branch(&mut self, branch: LinearityEnv, env: &mut LinearityEnv) {
         for (name, branch_usage) in &branch.variables {
             if let Some(env_usage) = env.variables.get_mut(name) {
-                if branch_usage.linearity == Linearity::Linear && branch_usage.usage_count != env_usage.usage_count {
+                if branch_usage.linearity == Linearity::Linear && usage_state_differs(&branch_usage, env_usage) {
                     self.errors.push(LinearityError::BranchUsageMismatch { name: name.clone(), span: None });
                 }
-                env_usage.usage_count = env_usage.usage_count.max(branch_usage.usage_count);
+                merge_usage(env_usage, branch_usage);
             }
         }
+    }
+
+    /// A linear or affine value cannot be used inside a loop that may run more than once.
+    fn check_loop_usage(
+        &mut self,
+        loop_env: &LinearityEnv,
+        env: &mut LinearityEnv,
+        kind: &str,
+    ) -> Result<(), Vec<LinearityError>> {
+        for (name, loop_usage) in &loop_env.variables {
+            if let Some(env_usage) = env.variables.get_mut(name) {
+                if matches!(env_usage.linearity, Linearity::Linear | Linearity::Affine)
+                    && (loop_usage.usage_count > env_usage.usage_count
+                        || loop_usage.consumed != env_usage.consumed
+                        || loop_usage.first_use != env_usage.first_use)
+                {
+                    self.errors.push(LinearityError::ClosureCaptureViolation(format!(
+                        "Linear variable '{}' cannot be used inside a {} loop",
+                        name, kind
+                    )));
+                }
+                merge_usage(env_usage, loop_usage);
+            }
+        }
+        Ok(())
     }
 
     fn check_unconsumed_linear_values(&mut self) -> Result<(), Vec<LinearityError>> {
@@ -784,6 +827,23 @@ impl LinearityChecker {
         } else {
             Err(errors)
         }
+    }
+}
+
+fn usage_state_differs(left: &UsageInfo, right: &UsageInfo) -> bool {
+    left.usage_count != right.usage_count
+        || left.consumed != right.consumed
+        || left.first_use != right.first_use
+}
+
+fn merge_usage(target: &mut UsageInfo, other: &UsageInfo) {
+    target.usage_count = target.usage_count.max(other.usage_count);
+    target.consumed |= other.consumed;
+    if target.first_use.is_none() {
+        target.first_use = other.first_use;
+    }
+    if target.last_use.is_none() {
+        target.last_use = other.last_use;
     }
 }
 

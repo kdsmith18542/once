@@ -7,7 +7,7 @@ use once_parse::OnceParser;
 use once_hir::HirBuilder;
 use once_ty::TypeChecker;
 use once_ty::effects::{EffectChecker, EffectRow};
-use once_linear::{LinearityChecker, Linearity};
+use once_linear::{LinearityChecker, Linearity, LinearityError};
 use once_rinf::RegionChecker;
 
 mod link;
@@ -1009,7 +1009,7 @@ fn fix_file(mode: &str, input: &PathBuf) -> anyhow::Result<()> {
     let tokens: Vec<_> = lexer.collect();
     let ast = OnceParser::parse(tokens).map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
     let mut builder = HirBuilder::new();
-    let hir = builder.build(ast).map_err(|e| anyhow::anyhow!("HIR error: {:?}", e))?;
+    let hir = builder.build(ast.clone()).map_err(|e| anyhow::anyhow!("HIR error: {:?}", e))?;
 
     match mode {
         "consumes" | "linearity" => {
@@ -1020,38 +1020,86 @@ fn fix_file(mode: &str, input: &PathBuf) -> anyhow::Result<()> {
                 }
                 Err(errors) => {
                     println!("Found {} linearity issues:", errors.len());
-                    
-                    // Attempt auto-fix: insert .consume() calls
-                    let mut modified = source.clone();
-                    let mut offset = 0i64;
-                    
+                    let mut insertions = std::collections::BTreeMap::<usize, String>::new();
+                    let mut pending_end = std::collections::BTreeSet::<String>::new();
+                    let mut fixed_names = std::collections::BTreeSet::<String>::new();
+                    let mut path_fixed = std::collections::BTreeSet::<String>::new();
+
                     for error in &errors {
-                        let error_str = format!("{:?}", error);
-                        // Extract variable name from error message
-                        if let Some(var_name) = extract_variable_name(&error_str) {
-                            // Find end of block to insert consume
-                            if let Some(pos) = find_insert_position(&modified, &var_name) {
-                                let pos = (pos as i64 + offset) as usize;
-                                let consume_call = format!("\n    {}.consume();", var_name);
-                                modified.insert_str(pos, &consume_call);
-                                offset += consume_call.len() as i64;
-                                println!("  - Fixed: inserted consume for '{}'", var_name);
-                            } else {
-                                println!("  - Could not auto-fix '{}': use 'using {} = expr {{...}}'", var_name, var_name);
+                        match error {
+                            LinearityError::LinearValueNotConsumed { name, span } => {
+                                if let Some(span) = span {
+                                    add_statement_before_offset(
+                                        &mut insertions,
+                                        &source,
+                                        span.start,
+                                        &format!("consume({});", name),
+                                    );
+                                    path_fixed.insert(name.clone());
+                                } else {
+                                    pending_end.insert(name.clone());
+                                }
+                                fixed_names.insert(name.clone());
                             }
+                            _ => println!("  - Not auto-fixed: {}", error),
                         }
                     }
-                    
-                    if offset > 0 {
-                        fs::write(input, &modified)?;
-                        println!("\nApplied {} auto-fix(es) to {}", 
-                            errors.iter().filter(|e| extract_variable_name(&format!("{:?}", e)).is_some()).count(),
-                            input.display());
-                    } else {
+
+                    if !pending_end.is_empty() {
+                        let tokens: Vec<_> = Lexer::new(&source).collect();
+                        for name in pending_end {
+                            let scopes = linear_function_scopes(&ast, &tokens, &name);
+                            if scopes.is_empty() {
+                                println!("  - Could not find a function declaring linear '{}'", name);
+                                continue;
+                            }
+                            for (body_start, close_brace) in scopes {
+                                let has_path_fix = path_fixed.contains(&name)
+                                    && insertions.keys().any(|&offset| offset >= body_start && offset < close_brace);
+                                if !has_path_fix {
+                                    add_statement_before_close(
+                                        &mut insertions,
+                                        &source,
+                                        close_brace,
+                                        &format!("consume({});", name),
+                                    );
+                                }
+                            }
+                            fixed_names.insert(name);
+                        }
+                    }
+
+                    if insertions.is_empty() {
                         println!("\nSuggestions:");
                         println!("  - Use 'using resource = expr {{ body }}'");
-                        println!("  - Add '.consume()' call before end of scope");
+                        println!("  - Add 'consume(name);' before the value goes out of scope");
                         println!("  - Mark variable as 'aff' for at-most-once consumption");
+                    } else {
+                        let mut modified = source.clone();
+                        for (offset, text) in insertions.iter().rev() {
+                            modified.insert_str(*offset, text);
+                        }
+                        // Never write a file that no longer parses.
+                        OnceParser::parse(Lexer::new(&modified).collect())
+                            .map_err(|e| anyhow::anyhow!("Auto-fix would produce invalid syntax: {}", e))?;
+                        let mut builder = HirBuilder::new();
+                        let fixed_hir = builder
+                            .build(OnceParser::parse(Lexer::new(&modified).collect())
+                                .map_err(|e| anyhow::anyhow!("Parse error after fix: {}", e))?)
+                            .map_err(|e| anyhow::anyhow!("HIR error after fix: {:?}", e))?;
+                        let remaining = LinearityChecker::new().check(&fixed_hir);
+                        fs::write(input, &modified)?;
+                        println!("\nApplied consume fixes for: {}", fixed_names.iter().cloned().collect::<Vec<_>>().join(", "));
+                        println!("Updated {}", input.display());
+                        match remaining {
+                            Ok(()) => println!("Linearity checking now passes."),
+                            Err(remaining) => {
+                                println!("Remaining linearity issues: {}", remaining.len());
+                                for error in remaining {
+                                    println!("  - {}", error);
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -1066,6 +1114,132 @@ fn fix_file(mode: &str, input: &PathBuf) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+fn add_statement_before_offset(
+    insertions: &mut std::collections::BTreeMap<usize, String>,
+    source: &str,
+    offset: usize,
+    statement: &str,
+) {
+    let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
+    let prefix = &source[line_start..offset];
+    if prefix.trim().is_empty() {
+        let text = format!("{}{}\n", prefix, statement);
+        insertions.entry(line_start).and_modify(|s| s.push_str(&text)).or_insert(text);
+    } else {
+        let text = format!("{} ", statement);
+        insertions.entry(offset).and_modify(|s| s.push_str(&text)).or_insert(text);
+    }
+}
+
+fn add_statement_before_close(
+    insertions: &mut std::collections::BTreeMap<usize, String>,
+    source: &str,
+    offset: usize,
+    statement: &str,
+) {
+    let line_start = source[..offset].rfind('\n').map_or(0, |i| i + 1);
+    let prefix = &source[line_start..offset];
+    if prefix.trim().is_empty() {
+        let text = format!("{}    {}\n", prefix, statement);
+        insertions.entry(line_start).and_modify(|s| s.push_str(&text)).or_insert(text);
+    } else {
+        let text = format!("{} ", statement);
+        insertions.entry(offset).and_modify(|s| s.push_str(&text)).or_insert(text);
+    }
+}
+
+fn block_declares_linear(block: &once_parse::Block, name: &str) -> bool {
+    block.statements.iter().any(|stmt| match stmt {
+        once_parse::Stmt::Let(let_stmt) => {
+            let_stmt.name == name
+                && matches!(
+                    let_stmt.type_annotation,
+                    Some(once_parse::Type::Linear(_) | once_parse::Type::Affine(_))
+                )
+        }
+        once_parse::Stmt::Expr(expr) => expr_declares_linear(expr, name),
+        once_parse::Stmt::Using(using_stmt) => {
+            using_stmt.name == name || block_declares_linear(&using_stmt.body, name)
+        }
+        _ => false,
+    })
+}
+
+fn expr_declares_linear(expr: &once_parse::Expr, name: &str) -> bool {
+    match expr {
+        once_parse::Expr::Block(block, _) => block_declares_linear(block, name),
+        once_parse::Expr::If { then_branch, else_branch, .. } => {
+            block_declares_linear(then_branch, name)
+                || else_branch.as_deref().is_some_and(|e| expr_declares_linear(e, name))
+        }
+        once_parse::Expr::Match { arms, .. } => arms.iter().any(|arm| expr_declares_linear(&arm.body, name)),
+        once_parse::Expr::For { body, .. } | once_parse::Expr::While { body, .. } => {
+            block_declares_linear(body, name)
+        }
+        _ => false,
+    }
+}
+
+fn fn_declares_linear(func: &once_parse::FnDecl, name: &str) -> bool {
+    let linear_param = func.params.iter().any(|param| {
+        param.name == name
+            && matches!(
+                param.type_annotation,
+                Some(once_parse::Type::Linear(_) | once_parse::Type::Affine(_))
+            )
+    });
+    linear_param || block_declares_linear(&func.body, name)
+}
+
+fn matching_brace_end(tokens: &[once_lex::TokenWithSpan], open_start: usize) -> Option<usize> {
+    let index = tokens
+        .iter()
+        .position(|token| token.span.start == open_start && token.token == once_lex::Token::LBrace)?;
+    let mut depth = 0usize;
+    for token in &tokens[index..] {
+        match token.token {
+            once_lex::Token::LBrace => depth += 1,
+            once_lex::Token::RBrace => {
+                depth = depth.saturating_sub(1);
+                if depth == 0 {
+                    return Some(token.span.start);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn linear_function_scopes(
+    ast: &once_parse::Program,
+    tokens: &[once_lex::TokenWithSpan],
+    name: &str,
+) -> Vec<(usize, usize)> {
+    let mut scopes = Vec::new();
+    let mut add = |func: &once_parse::FnDecl| {
+        if !fn_declares_linear(func, name) {
+            return;
+        }
+        let Some(body_span) = func.body.span else { return };
+        let Some(close) = matching_brace_end(tokens, body_span.start) else { return };
+        scopes.push((body_span.start, close));
+    };
+    for item in &ast.items {
+        match item {
+            once_parse::Item::FnDecl(func) => add(func),
+            once_parse::Item::TraitDecl(trait_decl) => {
+                for method in &trait_decl.methods { add(method); }
+            }
+            once_parse::Item::ImplBlock(impl_block) => {
+                for method in &impl_block.methods { add(method); }
+            }
+            _ => {}
+        }
+    }
+    scopes
 }
 
 fn generate_mir(input: &PathBuf) -> anyhow::Result<()> {
@@ -1406,28 +1580,6 @@ fn lint_file(input: &PathBuf) -> anyhow::Result<()> {
         }
     }
     Ok(())
-}
-
-/// Extract variable name from linearity error message
-fn extract_variable_name(error: &str) -> Option<String> {
-    if let Some(start) = error.find("name: \"") {
-        let rest = &error[start + 7..];
-        if let Some(end) = rest.find('"') {
-            return Some(rest[..end].to_string());
-        }
-    }
-    if let Some(start) = error.find("value '") {
-        let rest = &error[start + 7..];
-        if let Some(end) = rest.find('\'') {
-            return Some(rest[..end].to_string());
-        }
-    }
-    None
-}
-
-/// Find position to insert a consume call
-fn find_insert_position(source: &str, _var_name: &str) -> Option<usize> {
-    source.rfind('}').map(|pos| pos - 1)
 }
 
 /// Run tests from a directory or file

@@ -494,6 +494,24 @@ fn effects_command_reports_transitive_effects() {
     assert!(stdout.contains("Io"), "{stdout}");
 }
 
+#[test]
+fn fix_inserts_consume_inside_the_right_function() {
+    let dir = TempDir::new();
+    let source = "fn kept(a: Int) -> Unit {\n    print(\"kept\")\n}\n\nfn needs(x: lin Int) -> Unit {\n    let y = 1\n}\n\nfn main() -> Unit { }\n";
+    fs::write(dir.0.join("main.onc"), source).unwrap();
+    let output = once(&dir.0, &["fix", "main.onc"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let updated = fs::read_to_string(dir.0.join("main.onc")).unwrap();
+    assert!(updated.contains("consume(x);"), "{updated}");
+    let kept_body = updated.split("fn needs").next().unwrap();
+    assert!(!kept_body.contains("consume("), "{updated}");
+    let needs_body = updated.split("fn needs").nth(1).unwrap().split("fn main").next().unwrap();
+    assert!(needs_body.contains("consume(x);"), "{updated}");
+    // The fixed file parses and passes the linearity stage.
+    let check = once(&dir.0, &["linearity", "--input", "main.onc"]);
+    assert_eq!(check.status.code(), Some(0), "{}", text(&check.stdout));
+}
+
 // Verified goals
 
 const GOAL_FACTORIAL: &str = r#"goal factorial(n: Int) -> Int {
