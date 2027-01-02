@@ -539,6 +539,31 @@ fn array_elements_can_be_assigned() {
 }
 
 #[test]
+fn match_exhaustiveness_requires_a_catch_all_for_numbers_and_strings() {
+    let check = |source: &str, message: &str| {
+        assert_fails(&run(source), message);
+    };
+    check(
+        "fn main() -> Int { let x = match 1 { 1 => 2, 2 => 3 } x }",
+        "Non-exhaustive match",
+    );
+    check(
+        "fn main() -> Int { let x = match \"a\" { \"a\" => 1 } x }",
+        "Non-exhaustive match",
+    );
+    check(
+        "fn main() -> Int { let x = match 1 { 1 => 2, other if other > 0 => 3 } x }",
+        "Non-exhaustive match",
+    );
+    let with_catch_all = run("fn main() -> Unit { print(show(match 9 { 1 => 2, _ => 3 })) }");
+    assert_runs(&with_catch_all, "3\n", 0);
+    let with_binding = run("fn main() -> Unit { print(show(match 9 { 1 => 2, other => other })) }");
+    assert_runs(&with_binding, "9\n", 0);
+    let bools = run("fn main() -> Unit { print(show(match false { true => 1, false => 0 })) }");
+    assert_runs(&bools, "0\n", 0);
+}
+
+#[test]
 fn match_arms_can_return_without_braces() {
     let output = run(r#"fn classify(n: Int) -> Int {
         match n {

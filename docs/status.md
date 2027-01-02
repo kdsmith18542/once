@@ -6,6 +6,7 @@ Once is an experiment in early development. The front end covers much of the gra
 
 - `once build` compiles programs with functions, recursion, `let` and `var` variables, integers, floats, strings, arrays, comparisons, `if`, `while`, `for`, `break`, `continue` and `match` to an executable or an object file.
 - `once run` compiles a program and runs it. Programs run on Linux, macOS and Windows.
+- `match` checks `Bool` and enum cases for exhaustiveness, and requires a catch-all arm for number and string matches.
 - `print` writes a line of text. `show` turns an `Int`, `Float`, `Bool` or `Str` into text, as in `print(show(42))`.
 - The exit code is the value of `main`, or 0 when `main` returns `Unit`. `main` takes no parameters.
 - `return` leaves a function from anywhere in its body, including directly from a `match` arm (`0 => return 1`).
@@ -26,7 +27,6 @@ Language and code generation:
 
 - Struct fields can't be assigned to. Arrays can't be joined or shown.
 - `+`, `-`, `*` and `/` don't work on values of a type parameter. `+`, `==` and `!=` need an operand whose type is known, so a parameter may need a type annotation.
-- A `match` on numbers or strings isn't checked for missing cases unless every arm returns.
 - `%` takes only `Int` values, and a `Float` can't be passed to a generic function.
 - `print` and `show` are functions. There are no methods, so `value.show()` from the specification doesn't work.
 - Programs can't read input or files, and can't use tasks or channels.

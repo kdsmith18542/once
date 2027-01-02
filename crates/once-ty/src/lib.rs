@@ -1324,18 +1324,15 @@ impl TypeChecker {
                     env.region_constraints.extend(arm_env.region_constraints);
                 }
 
-                // When every arm returns, no value is left for the code after the match
-                if arms.iter().all(|arm| arm.body.always_returns()) && !whole.always_returns() {
-                    self.errors.push(TypeError::NonExhaustiveMatch {
-                        missing: vec!["_".to_string()],
-                        span: self.current_span,
-                    });
-                }
-
-                // Check exhaustiveness
+                // Check exhaustiveness. An unguarded wildcard or variable binding
+                // covers every value; otherwise Bool and enum patterns need all
+                // their cases, and number/string literals always need a catch-all.
                 let source_span = span.map(|hs| SourceSpan { start: hs.start, end: hs.end, line: hs.line, column: hs.column });
-                let has_wildcard = arms.iter().any(|arm| matches!(arm.pattern, HirPattern::Wildcard));
-                if !has_wildcard {
+                let has_catch_all = arms.iter().any(|arm| {
+                    arm.guard.is_none()
+                        && matches!(arm.pattern, HirPattern::Wildcard | HirPattern::Ident(_))
+                });
+                if !has_catch_all {
                     let first_non_ident = arms.iter().find_map(|arm| {
                         match &arm.pattern {
                             HirPattern::Literal(_) | HirPattern::EnumVariant { .. } => Some(&arm.pattern),
@@ -1344,8 +1341,8 @@ impl TypeChecker {
                     });
                     match first_non_ident {
                         Some(HirPattern::Literal(HirLiteral::Bool(_))) => {
-                            let has_true = arms.iter().any(|arm| matches!(arm.pattern, HirPattern::Literal(HirLiteral::Bool(true))));
-                            let has_false = arms.iter().any(|arm| matches!(arm.pattern, HirPattern::Literal(HirLiteral::Bool(false))));
+                            let has_true = arms.iter().any(|arm| arm.guard.is_none() && matches!(arm.pattern, HirPattern::Literal(HirLiteral::Bool(true))));
+                            let has_false = arms.iter().any(|arm| arm.guard.is_none() && matches!(arm.pattern, HirPattern::Literal(HirLiteral::Bool(false))));
                             let mut missing = Vec::new();
                             if !has_true { missing.push("true".to_string()); }
                             if !has_false { missing.push("false".to_string()); }
@@ -1357,6 +1354,7 @@ impl TypeChecker {
                             for (_type_name, type_decl) in &self.type_decls {
                                 if type_decl.variants.iter().any(|v| v.name == *name) {
                                     let covered: std::collections::HashSet<&str> = arms.iter()
+                                        .filter(|arm| arm.guard.is_none())
                                         .filter_map(|arm| {
                                             if let HirPattern::EnumVariant { name, .. } = &arm.pattern {
                                                 Some(name.as_str())
@@ -1376,7 +1374,19 @@ impl TypeChecker {
                                 }
                             }
                         }
-                        _ => {}
+                        Some(HirPattern::Literal(_)) => {
+                            self.errors.push(TypeError::NonExhaustiveMatch {
+                                missing: vec!["_".to_string()],
+                                span: source_span,
+                            });
+                        }
+                        None => {
+                            self.errors.push(TypeError::NonExhaustiveMatch {
+                                missing: vec!["_".to_string()],
+                                span: source_span,
+                            });
+                        }
+                        Some(_) => {}
                     }
                 }
                 
