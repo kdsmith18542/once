@@ -430,6 +430,53 @@ fn a_statement_can_follow_a_block_without_a_semicolon() {
     assert_runs(&output, "-16\n46\n2\n", 0);
 }
 
+// Formatting and fixes
+
+#[test]
+fn fmt_preserves_program_meaning() {
+    let dir = TempDir::new();
+    let source = r#"fn main() -> Unit {
+        let a = (1 + 2) * 3
+        let b = 20 - (5 + 4)
+        let c = (1 + 2) * (3 + 4)
+        let d = -(a + b)
+        let zero = 0
+        print(show(a))
+        print(show(b))
+        print(show(c))
+        print(show(d))
+        if a > b { print("yes") } else { print("no") }
+        print(show(zero))
+    }
+"#;
+    fs::write(dir.0.join("main.onc"), source).unwrap();
+    let before = once(&dir.0, &["run", "--input", "main.onc"]);
+    assert_eq!(before.status.code(), Some(0), "{}", text(&before.stderr));
+
+    let formatted = once(&dir.0, &["fmt", "main.onc"]);
+    assert_eq!(formatted.status.code(), Some(0), "{}", text(&formatted.stderr));
+    let after_text = fs::read_to_string(dir.0.join("main.onc")).unwrap();
+    for expected in ["(1 + 2) * 3", "20 - (5 + 4)", "(1 + 2) * (3 + 4)", "-(a + b)"] {
+        assert!(after_text.contains(expected), "missing `{expected}` in\n{after_text}");
+    }
+
+    let after = once(&dir.0, &["run", "--input", "main.onc"]);
+    assert_eq!((text(&after.stdout), text(&after.stderr)), (text(&before.stdout), text(&before.stderr)));
+    assert_eq!(after.status.code(), Some(0));
+
+    let second = once(&dir.0, &["fmt", "main.onc"]);
+    assert_eq!(second.status.code(), Some(0));
+    assert!(text(&second.stdout).contains("Already formatted"));
+
+    // --check leaves an unformatted file untouched and exits 1.
+    fs::write(dir.0.join("rough.onc"), "fn main()->Unit{print(\"x\")}\n").unwrap();
+    let rough_before = fs::read_to_string(dir.0.join("rough.onc")).unwrap();
+    let checked = once(&dir.0, &["fmt", "rough.onc", "--check"]);
+    assert_eq!(checked.status.code(), Some(1));
+    assert!(text(&checked.stderr).contains("is not formatted"));
+    assert_eq!(fs::read_to_string(dir.0.join("rough.onc")).unwrap(), rough_before);
+}
+
 // Verified goals
 
 const GOAL_FACTORIAL: &str = r#"goal factorial(n: Int) -> Int {

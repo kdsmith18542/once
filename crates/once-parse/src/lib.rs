@@ -1896,7 +1896,10 @@ Ok(ReturnStmt { value, span: Some(start_span) })
 
     // Precedence level 9: Postfix function calls, array indexing
     fn parse_postfix_expr(tokens: &mut std::iter::Peekable<std::vec::IntoIter<TokenWithSpan>>) -> Result<Expr, String> {
+        let starts_with_paren = matches!(tokens.peek().map(|t| &t.token), Some(Token::LParen));
         let mut expr = Self::parse_primary(tokens)?;
+        // `(Name) {` is a parenthesized expression followed by a block, not a struct literal.
+        let allow_struct_literal = !starts_with_paren;
         loop {
             if let Some(t) = tokens.peek() {
                 match t.token {
@@ -1961,6 +1964,7 @@ Ok(ReturnStmt { value, span: Some(start_span) })
                     }
                     Token::LBrace => {
                         // Struct literal: only if the ident starts with uppercase (Once convention)
+                        if allow_struct_literal {
                         if let Expr::Ident(name, _) = &expr {
                             if name.chars().next().map_or(false, |c| c.is_uppercase()) {
                                 let name = name.clone();
@@ -1992,6 +1996,7 @@ Ok(ReturnStmt { value, span: Some(start_span) })
                                 expr = Expr::Struct { name, fields, span: None };
                                 continue;
                             }
+                        }
                         }
                         break;
                     }
