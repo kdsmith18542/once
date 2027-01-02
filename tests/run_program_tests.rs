@@ -21,8 +21,34 @@ use std::time::{Duration, Instant};
 /// `print`, and the array length function from once-runtime.
 const SUPPORT_C: &str = r#"
 #include <stdio.h>
+#include <string.h>
 long print(const char *s) { puts(s); fflush(stdout); return 0; }
 long once_runtime_load_length(long array) { return ((long *)array)[1]; }
+long once_same_array_int(long a, long b) {
+    long *x = (long *)a, *y = (long *)b;
+    if (x[1] != y[1]) return 0;
+    for (long i = 0; i < x[1]; i++) if (x[2 + i] != y[2 + i]) return 0;
+    return 1;
+}
+long once_same_array_float(long a, long b) {
+    long *x = (long *)a, *y = (long *)b;
+    if (x[1] != y[1]) return 0;
+    for (long i = 0; i < x[1]; i++) {
+        double dx, dy;
+        memcpy(&dx, &x[2 + i], 8);
+        memcpy(&dy, &y[2 + i], 8);
+        if (dx != dy) return 0;
+    }
+    return 1;
+}
+long once_same_array_text(long a, long b) {
+    long *x = (long *)a, *y = (long *)b;
+    if (x[1] != y[1]) return 0;
+    for (long i = 0; i < x[1]; i++) {
+        if (strcmp((const char *)x[2 + i], (const char *)y[2 + i]) != 0) return 0;
+    }
+    return 1;
+}
 "#;
 
 /// Calls a Once function from C with an array. The layout is a two-word header (the second word is the length), then the elements.
