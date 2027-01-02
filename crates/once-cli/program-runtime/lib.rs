@@ -18,6 +18,12 @@ fn panic(_: &core::panic::PanicInfo) -> ! {
     unsafe { abort() }
 }
 
+/// Some prebuilt `compiler_builtins` objects for AArch64 Linux keep a
+/// personality reference even with `panic=abort`; satisfy the linker.
+#[cfg(all(target_arch = "aarch64", target_os = "linux"))]
+#[no_mangle]
+pub extern "C" fn rust_eh_personality() {}
+
 /// Write a line of text to standard output.
 #[no_mangle]
 pub unsafe extern "C" fn print(text: *const c_char) -> i64 {
