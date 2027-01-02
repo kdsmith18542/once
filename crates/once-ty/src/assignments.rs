@@ -100,14 +100,16 @@ impl<'a> AssignmentChecker<'a> {
             } => {
                 self.expr(left);
                 self.expr(right);
-                if let (HirBinaryOp::Assign, HirExpr::Ident(name, _)) = (op, left.as_ref()) {
+                if matches!(op, HirBinaryOp::Assign) {
                     // The type checker reports names that are not in scope
-                    let mutable = self.scopes.iter().rev().find_map(|s| s.get(name.as_str()));
-                    if mutable == Some(&false) {
-                        self.errors.push(TypeError::AssignToImmutable {
-                            name: name.clone(),
-                            span: source_span(*span),
-                        });
+                    if let Some(name) = lvalue_root(left) {
+                        let mutable = self.scopes.iter().rev().find_map(|s| s.get(name));
+                        if mutable == Some(&false) {
+                            self.errors.push(TypeError::AssignToImmutable {
+                                name: name.to_string(),
+                                span: source_span(*span),
+                            });
+                        }
                     }
                 }
             }
@@ -173,6 +175,14 @@ impl<'a> AssignmentChecker<'a> {
             HirPattern::EnumVariant { fields, .. } => fields.iter().for_each(|f| self.pattern(f)),
             HirPattern::Literal(_) | HirPattern::Wildcard => {}
         }
+    }
+}
+
+fn lvalue_root(expr: &HirExpr) -> Option<&str> {
+    match expr {
+        HirExpr::Ident(name, _) => Some(name),
+        HirExpr::Index { base, .. } | HirExpr::FieldAccess { base, .. } => lvalue_root(base),
+        _ => None,
     }
 }
 

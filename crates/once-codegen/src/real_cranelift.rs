@@ -584,6 +584,30 @@ impl RealCraneliftCodegen {
                 Ok(())
             }
             MirOp::Move { from, to } => {
+                if let MirLocation::Index { base, index } = to {
+                    let from_var = *var_map.get(from).ok_or_else(|| {
+                        RealCodegenError::UnsupportedOp(format!("Move from uninitialized variable: {:?}", from))
+                    })?;
+                    let value = builder.use_var(from_var);
+                    let base_var = *var_map.get(base.as_ref()).ok_or_else(|| {
+                        RealCodegenError::UnsupportedOp(format!("Store Index base var not found: {:?}", base))
+                    })?;
+                    let index_var = *var_map.get(index.as_ref()).ok_or_else(|| {
+                        RealCodegenError::UnsupportedOp(format!("Store Index index var not found: {:?}", index))
+                    })?;
+                    let base_ptr = builder.use_var(base_var);
+                    let index_val = builder.use_var(index_var);
+                    let three = builder.ins().iconst(types::I64, 3);
+                    let offset = builder.ins().ishl(index_val, three);
+                    let addr = builder.ins().iadd(base_ptr, offset);
+                    let flags = ir::MemFlags::trusted();
+                    let element_type = match value_type(from) {
+                        HirType::Float => types::F64,
+                        _ => types::I64,
+                    };
+                    builder.ins().store(flags, value, addr, ARRAY_HEADER_SIZE);
+                    return Ok(());
+                }
                 let val: Value;
                 if let MirLocation::Index { base, index } = from {
                     let base_var = *var_map.get(base.as_ref()).ok_or_else(|| {

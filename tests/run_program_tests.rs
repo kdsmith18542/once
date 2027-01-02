@@ -391,6 +391,33 @@ fn array_reads_out_of_bounds_trap() {
 }
 
 #[test]
+fn array_elements_can_be_assigned() {
+    assert_int(
+        "fn run() -> Int { var xs = [1, 2, 3] xs[0] = 10 xs[2] = xs[0] + 5 return xs[0] + xs[1] + xs[2] }",
+        27,
+    );
+    assert_prints(
+        "fn main() -> Int { var xs = [\"a\", \"b\"] xs[1] = \"c\" print(xs[0] + xs[1]) return 0 }",
+        "ac\n",
+    );
+    let outcome = run("fn main() -> Int { var xs = [1, 2] let i = 2 xs[i] = 9 return 0 }");
+    assert_eq!(outcome.signal, Some(SIGILL), "out-of-bounds assignment should trap");
+    assert_eq!(outcome.stdout, "");
+}
+
+#[test]
+fn assigning_array_elements_requires_a_mutable_array() {
+    assert_rejected(
+        "fn main() -> Int { let xs = [1, 2] xs[0] = 3 return 0 }",
+        "type: [AssignToImmutable",
+    );
+    assert_rejected(
+        "fn f(xs: [Int; 2]) -> Int { xs[0] = 3 return 0 } fn main() -> Int { return 0 }",
+        "type: [AssignToImmutable",
+    );
+}
+
+#[test]
 fn for_visits_each_element() {
     let outcome = run_on_array(
         "fn run(xs: [Int; 3], i: Int) -> Int {

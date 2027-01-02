@@ -1670,8 +1670,8 @@ Ok(ReturnStmt { value, span: Some(start_span) })
             _ => return Ok(target),
         };
         tokens.next(); // consume the operator
-        if !matches!(target, Expr::Ident(..)) {
-            return Err("Expected a variable name on the left of an assignment".to_string());
+        if !matches!(target, Expr::Ident(..) | Expr::Index { .. }) {
+            return Err("Expected a variable or array element on the left of an assignment".to_string());
         }
         // Assignment is right-associative
         let value = Self::parse_expr(tokens)?;

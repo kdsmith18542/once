@@ -524,6 +524,21 @@ fn strings_can_be_ordered() {
     assert_runs(&output, "true\ntrue\ntrue\ntrue\nfalse\ntrue\n", 0);
 }
 
+#[test]
+fn array_elements_can_be_assigned() {
+    let output = run(r#"fn main() -> Unit {
+        var xs = [1, 2, 3]
+        xs[1] = xs[0] + 40
+        print(show(xs[0]) + " " + show(xs[1]) + " " + show(xs[2]))
+        var ys = ["a", "b"]
+        ys[1] = "c"
+        print(ys[0] + ys[1])
+    }"#);
+    assert_runs(&output, "1 41 3\nac\n", 0);
+    let immutable = run("fn main() -> Unit { let xs = [1, 2] xs[0] = 3 }");
+    assert_fails(&immutable, "Cannot assign to 'xs'");
+}
+
 // Verified goals
 
 const GOAL_FACTORIAL: &str = r#"goal factorial(n: Int) -> Int {
