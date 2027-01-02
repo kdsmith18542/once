@@ -430,6 +430,58 @@ fn a_statement_can_follow_a_block_without_a_semicolon() {
     assert_runs(&output, "-16\n46\n2\n", 0);
 }
 
+// Verified goals
+
+const GOAL_FACTORIAL: &str = r#"goal factorial(n: Int) -> Int {
+    spec: "Calculates the factorial of a non-negative integer n.";
+    constraints: ["Must be pure with no side effects"];
+    examples: [
+        in(0) -> out 1,
+        in(1) -> out 1,
+        in(5) -> out 120,
+    ];
+}"#;
+
+#[test]
+fn goal_eject_verifies_examples_and_writes_output() {
+    let dir = TempDir::new();
+    fs::write(dir.0.join("goal.onc"), GOAL_FACTORIAL).unwrap();
+    fs::write(
+        dir.0.join("candidate_good.onc"),
+        "fn factorial(n: Int) -> Int {\n    if n <= 1 { return 1 }\n    return n * factorial(n - 1)\n}\n",
+    )
+    .unwrap();
+    let output = once(&dir.0, &[
+        "goal", "eject", "factorial",
+        "--file", "goal.onc",
+        "--candidate", "candidate_good.onc",
+    ]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    assert!(text(&output.stdout).contains("3 example(s) executed"));
+    let ejected = fs::read_to_string(dir.0.join("goal.ejected.onc")).unwrap();
+    assert!(ejected.contains("fn factorial(n: Int) -> Int"));
+    assert!(!ejected.contains("goal factorial"));
+}
+
+#[test]
+fn goal_eject_rejects_bad_candidate_without_writing() {
+    let dir = TempDir::new();
+    fs::write(dir.0.join("goal.onc"), GOAL_FACTORIAL).unwrap();
+    fs::write(
+        dir.0.join("candidate_bad.onc"),
+        "fn factorial(n: Int) -> Int {\n    return 0\n}\n",
+    )
+    .unwrap();
+    let output = once(&dir.0, &[
+        "goal", "eject", "factorial",
+        "--file", "goal.onc",
+        "--candidate", "candidate_bad.onc",
+    ]);
+    assert_eq!(output.status.code(), Some(1));
+    assert!(text(&output.stderr).contains("example 0 failed"), "{}", text(&output.stderr));
+    assert!(!dir.0.join("goal.ejected.onc").exists());
+}
+
 #[test]
 fn programs_with_many_functions_and_loops_compile() {
     let count = 60;

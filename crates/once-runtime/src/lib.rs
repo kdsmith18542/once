@@ -305,24 +305,24 @@ impl fmt::Display for Runtime {
 // Global runtime instance and C-compatible FFI exports
 // ================================================================
 
-use lazy_static::lazy_static;
+static GLOBAL_RUNTIME: std::sync::OnceLock<Mutex<Runtime>> = std::sync::OnceLock::new();
 
-lazy_static! {
-    static ref GLOBAL_RUNTIME: Mutex<Runtime> = Mutex::new(Runtime::new());
+fn global_runtime() -> &'static Mutex<Runtime> {
+    GLOBAL_RUNTIME.get_or_init(|| Mutex::new(Runtime::new()))
 }
 
 
 
 #[no_mangle]
 pub extern "C" fn once_runtime_spawn(_func_ptr: i64, _args_ptr: i64) -> i64 {
-    let mut runtime = GLOBAL_RUNTIME.lock().unwrap();
+    let mut runtime = global_runtime().lock().unwrap();
     let handle = runtime.spawn_task("spawned".to_string(), vec![]);
     handle.id as i64
 }
 
 #[no_mangle]
 pub extern "C" fn once_runtime_send(channel_id: i64, value: i64) -> i64 {
-    let runtime = GLOBAL_RUNTIME.lock().unwrap();
+    let runtime = global_runtime().lock().unwrap();
     let result = runtime.send_to_channel(channel_id as usize, Value::Int(value));
     match result {
         Ok(()) => 0,
@@ -332,7 +332,7 @@ pub extern "C" fn once_runtime_send(channel_id: i64, value: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn once_runtime_recv(channel_id: i64) -> i64 {
-    let runtime = GLOBAL_RUNTIME.lock().unwrap();
+    let runtime = global_runtime().lock().unwrap();
     let result = runtime.recv_from_channel(channel_id as usize);
     match result {
         Ok(Value::Int(v)) => v,
@@ -343,7 +343,7 @@ pub extern "C" fn once_runtime_recv(channel_id: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn once_runtime_await(task_handle: i64) -> i64 {
-    let mut runtime = GLOBAL_RUNTIME.lock().unwrap();
+    let mut runtime = global_runtime().lock().unwrap();
     let handle = TaskHandle {
         id: task_handle as usize,
         status: TaskStatus::Pending,
@@ -359,7 +359,7 @@ pub extern "C" fn once_runtime_await(task_handle: i64) -> i64 {
 
 #[no_mangle]
 pub extern "C" fn once_runtime_create_group() -> i64 {
-    let mut runtime = GLOBAL_RUNTIME.lock().unwrap();
+    let mut runtime = global_runtime().lock().unwrap();
     runtime.create_group() as i64
 }
 
@@ -369,7 +369,7 @@ pub extern "C" fn once_runtime_spawn_in_group(
     _func_ptr: i64,
     _args_ptr: i64,
 ) -> i64 {
-    let mut runtime = GLOBAL_RUNTIME.lock().unwrap();
+    let mut runtime = global_runtime().lock().unwrap();
     let handle =
         runtime.spawn_in_group(group_id as usize, "spawned".to_string(), vec![]);
     handle.id as i64
@@ -377,7 +377,7 @@ pub extern "C" fn once_runtime_spawn_in_group(
 
 #[no_mangle]
 pub extern "C" fn once_runtime_await_group(group_id: i64) -> i64 {
-    let mut runtime = GLOBAL_RUNTIME.lock().unwrap();
+    let mut runtime = global_runtime().lock().unwrap();
     match runtime.await_group(group_id as usize) {
         Ok(_) => 0,
         Err(_) => -1,
@@ -685,7 +685,7 @@ mod tests {
 
     #[test]
     fn test_c_channel_send_recv() {
-        let mut runtime = GLOBAL_RUNTIME.lock().unwrap();
+        let mut runtime = global_runtime().lock().unwrap();
         let channel = runtime.create_channel(10, BackpressurePolicy::Blocking);
         let channel_id = channel.id as i64;
         drop(runtime);

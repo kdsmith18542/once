@@ -5,6 +5,13 @@ use thiserror::Error;
 use sha2::{Sha256, Digest};
 use hex;
 
+/// Current UTC time as RFC 3339 (replaces unmaintained `chrono`).
+pub fn rfc3339_now() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
 /// Errors for lockfile operations
 #[derive(Error, Debug, Clone)]
 pub enum LockfileError {
@@ -99,7 +106,7 @@ impl LockfileManager {
                     edges: Vec::new(),
                 },
                 effect_constraints: HashMap::new(),
-                generated_at: chrono::Utc::now().to_rfc3339(),
+                generated_at: rfc3339_now(),
                 lockfile_hash: String::new(),
             },
         }
@@ -127,7 +134,7 @@ impl LockfileManager {
     /// Save lockfile to file
     pub fn save_to_file(&mut self, path: &str) -> Result<(), LockfileError> {
         // Update generated_at timestamp
-        self.lockfile.generated_at = chrono::Utc::now().to_rfc3339();
+        self.lockfile.generated_at = rfc3339_now();
         
         // Compute and update lockfile hash
         self.lockfile.lockfile_hash = Self::compute_lockfile_hash(&self.lockfile)?;

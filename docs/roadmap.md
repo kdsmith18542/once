@@ -9,4 +9,4 @@ In order. Each step needs tests that compile, run and check real programs.
 5. **Packages.** Enforced capabilities, one lockfile format and signed packages.
 6. **WebAssembly.** Real component output.
 
-The goal language in [part 5 of the specification](spec/05-goals.md) comes after the core language works.
+The goal language in [part 5 of the specification](spec/05-goals.md) is partly available: `once goal eject` checks an explicit candidate against a goal's signature, checks and examples. Full synthesis comes after the core language works.

@@ -23,7 +23,6 @@ once-runtime = { path = "../once-runtime" }
 once-build = { path = "../once-build" }
 once-lsp = { path = "../once-lsp" }
 clap = { workspace = true }
-indicatif = { workspace = true }
 anyhow = { workspace = true }
 thiserror = { workspace = true }
 serde_json = { workspace = true }

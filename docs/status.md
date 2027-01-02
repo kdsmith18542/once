@@ -15,6 +15,7 @@ Once is an experiment in early development. The front end covers much of the gra
 - Array reads are checked at run time, and an index outside the array stops the program.
 - `once parse`, `hir`, `typecheck`, `effects`, `linearity`, `regions` and `mir` show the result of each compiler stage.
 - The linearity check catches direct reuse of a linear value, and one that is never used.
+- `once goal eject` verifies a candidate implementation against a `goal` declaration's signature, type/effect/linearity/region/MIR checks and executable examples before writing `*.ejected.onc`. Any failure writes nothing. `--solver stub` is an explicit placeholder and `--solver http` uses a configured OpenAI-compatible endpoint.
 - The language server reports errors as you type, and has basic completion and hover.
 
 Of the files in [`examples`](../examples), `hello_world.onc`, `simple_async.onc` and `hello/main.onc` compile. The others show planned syntax.
@@ -42,4 +43,5 @@ Tools:
 
 - `once fmt` and `once fix` overwrite the file. `fmt` removes comments and can change the meaning of an expression by dropping parentheses. Don't use them on files you want to keep.
 - A program is one file. `once build-project` makes a separate program from each `.onc` file.
+- Goal examples execute literal inputs and outputs only, and `--solver stub` produces placeholder bodies that still have to pass the verification gate.
 - Actors, WebAssembly output, the capability-aware linker and the optimizer are separate crates that `once` doesn't use.

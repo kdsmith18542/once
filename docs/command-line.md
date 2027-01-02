@@ -49,7 +49,7 @@ Each takes `--input FILE`.
 | --- | --- |
 | `once fmt FILE` | format the file; removes comments |
 | `once fix FILE` | insert missing `consume` calls |
-| `once goal eject --file FILE NAME` | write a copy of the file, `*.ejected.onc`, with the goal `NAME` turned into a function |
+| `once goal eject NAME --file FILE [--candidate FILE] [--solver stub\|http]` | verify a candidate (or synthesized implementation) against the goal contract and examples, then write `*.ejected.onc`; a failed check writes nothing |
 
 ## Editors
 

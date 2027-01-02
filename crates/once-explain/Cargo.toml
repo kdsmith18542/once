@@ -9,7 +9,7 @@ once-ty = { path = "../once-ty" }
 once-linear = { path = "../once-linear" }
 once-rinf = { path = "../once-rinf" }
 once-lex = { path = "../once-lex" }
-thiserror = "1.0"
-colored = "2.0"
+thiserror = "2.0"
+colored = "3.0"
 
 

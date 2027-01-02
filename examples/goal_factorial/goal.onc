@@ -1,0 +1,19 @@
+// Goal declaration (spec Part 5): intent + constraints + executable examples.
+// Verify any candidate implementation with:
+//   once goal eject factorial --file examples/goal_factorial/goal.onc \
+//       --candidate examples/goal_factorial/candidate_good.onc
+// A candidate that fails type/effect/linearity/MIR checks or any example
+// is rejected and nothing is written.
+goal factorial(n: Int) -> Int {
+    spec: "Calculates the factorial of a non-negative integer n.";
+    constraints: [
+        "Must be pure with no side effects",
+        "Should return 1 if n is 0",
+        "Should handle n up to 20 without overflow on a 64-bit Int",
+    ];
+    examples: [
+        in(0) -> out 1,
+        in(1) -> out 1,
+        in(5) -> out 120,
+    ];
+}

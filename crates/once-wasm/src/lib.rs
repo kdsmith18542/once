@@ -1,8 +1,14 @@
+//! Capability-interface and contract modelling for Once.
+//!
+//! Real Wasm component emission lives in the sibling CanvasContracts
+//! project. This crate models the interface and contract types a backend
+//! must satisfy; `create_component_from_hir` returns an error instead of
+//! fabricating a component.
+
 use once_hir::HirProgram;
 use serde::{Serialize, Deserialize};
 use std::collections::HashMap;
 use thiserror::Error;
-use anyhow::Result;
 use sha2::{Sha256, Digest};
 use hex;
 
@@ -265,26 +271,20 @@ impl WasmComponentFfi {
             region_hash,
             capability_hash,
             signature,
-            timestamp: chrono::Utc::now().to_rfc3339(),
+            timestamp: time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .unwrap_or_default(),
         })
     }
 
-    /// Create component from HIR program
-    pub fn create_component_from_hir(&self, _name: String, hir: &HirProgram) -> Result<Vec<u8>, WasmComponentError> {
-        // Simplified component creation - just return serialized interface and proof
-        // In a full implementation, this would use wasm-encoder to create a proper Wasm module
-        
-        let interface = self.extract_interface_from_hir(hir)?;
-        let proof = self.generate_pcc_lite_proof(&interface)?;
-        
-        // Create a simple JSON representation for now
-        let component_data = serde_json::json!({
-            "interface": interface,
-            "proof": proof,
-        });
-        
-        serde_json::to_vec(&component_data)
-            .map_err(|e| WasmComponentError::ComponentEncodingError(e.to_string()))
+    /// Create a component from a HIR program.
+    ///
+    /// Component emission uses CanvasContracts' CoreIR→Wasm/WIT pipeline;
+    /// this crate only models interfaces and contracts.
+    pub fn create_component_from_hir(&self, _name: String, _hir: &HirProgram) -> Result<Vec<u8>, WasmComponentError> {
+        Err(WasmComponentError::ComponentEncodingError(
+            "Wasm component emission is not implemented in once-wasm; use CanvasContracts' CoreIR/WIT pipeline".to_string(),
+        ))
     }
 
     /// Extract capabilities from HIR
@@ -429,9 +429,9 @@ mod tests {
     fn test_component_creation_from_hir() {
         let ffi = WasmComponentFfi::new();
         let hir = create_test_hir();
-        let component_bytes = ffi.create_component_from_hir("test".to_string(), &hir).unwrap();
-        
-        assert!(!component_bytes.is_empty());
+        // Emission is not implemented; it must fail rather than fabricate bytes.
+        let result = ffi.create_component_from_hir("test".to_string(), &hir);
+        assert!(result.is_err());
     }
 
     fn create_test_hir() -> HirProgram {

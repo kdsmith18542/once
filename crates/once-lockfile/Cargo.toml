@@ -10,9 +10,9 @@ once-rinf = { path = "../once-rinf" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "0.8"
-thiserror = "1.0"
-chrono = { version = "0.4", features = ["serde"] }
-sha2 = "0.10"
+thiserror = "2.0"
+time = { version = "0.3", features = ["formatting"] }
+sha2 = "0.11"
 hex = "0.4"
 
 
