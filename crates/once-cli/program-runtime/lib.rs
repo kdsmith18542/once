@@ -148,6 +148,75 @@ pub unsafe extern "C" fn once_same_array_text(first: *const i64, second: *const 
     1
 }
 
+unsafe fn write_bytes(out: *mut u8, position: &mut usize, bytes: &[u8]) {
+    let mut index = 0;
+    while index < bytes.len() {
+        *out.add(*position + index) = bytes[index];
+        index += 1;
+    }
+    *position += bytes.len();
+}
+
+/// Render an array as `[a, b, c]`; kind 0=Int, 1=Float, 2=Bool, 3=Str.
+unsafe fn show_array(array: *const i64, kind: u8) -> *mut c_char {
+    let length = *array.add(1) as usize;
+    let mut capacity = 4usize;
+    if kind == 3 {
+        let mut index = 0;
+        while index < length {
+            let pointer = *array.add(2 + index) as *const c_char;
+            capacity += CStr::from_ptr(pointer).to_bytes().len() + 2;
+            index += 1;
+        }
+    } else {
+        capacity += length * 64;
+    }
+    let out: *mut u8 = malloc(capacity).cast();
+    if out.is_null() {
+        abort();
+    }
+    let mut position = 0usize;
+    write_bytes(out, &mut position, b"[");
+    let mut index = 0;
+    while index < length {
+        if index > 0 {
+            write_bytes(out, &mut position, b", ");
+        }
+        let element = *array.add(2 + index);
+        let text = match kind {
+            0 => once_show_int(element),
+            1 => once_show_float(*(array.add(2 + index).cast::<f64>())),
+            2 => once_show_bool(element),
+            _ => element as *mut c_char,
+        };
+        write_bytes(out, &mut position, CStr::from_ptr(text).to_bytes());
+        index += 1;
+    }
+    write_bytes(out, &mut position, b"]");
+    write_bytes(out, &mut position, b"\0");
+    out.cast()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn once_show_array_int(array: *const i64) -> *mut c_char {
+    show_array(array, 0)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn once_show_array_float(array: *const i64) -> *mut c_char {
+    show_array(array, 1)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn once_show_array_bool(array: *const i64) -> *mut c_char {
+    show_array(array, 2)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn once_show_array_text(array: *const i64) -> *mut c_char {
+    show_array(array, 3)
+}
+
 /// Long enough for any Int or Float.
 const SHOW_CAPACITY: usize = 32;
 

@@ -26,9 +26,10 @@ const ARRAY_HEADER_SIZE: i32 = 16;
 /// What an executable can import: the library that `once` links to each program, which is in
 /// `once-cli/program-runtime`, and the C library.
 const PROGRAM_RUNTIME: &[&str] = &[
-    "print", "once_show_int", "once_show_float", "once_show_bool", "once_join_text", "once_same_text",
-    "once_compare_text", "once_runtime_load_length", "once_same_array_int", "once_same_array_float",
-    "once_same_array_text", "malloc", "free",
+    "print", "once_show_int", "once_show_float", "once_show_bool",
+    "once_show_array_int", "once_show_array_float", "once_show_array_bool", "once_show_array_text",
+    "once_join_text", "once_same_text", "once_compare_text", "once_runtime_load_length",
+    "once_same_array_int", "once_same_array_float", "once_same_array_text", "malloc", "free",
 ];
 
 /// Code generation errors for the real Cranelift backend.
@@ -252,9 +253,10 @@ impl RealCraneliftCodegen {
         let (params, returns): (&[ir::Type], &[ir::Type]) = match name {
             "once_show_float" => (&[types::F64], &[types::I64]),
             "print" | "println" | "file_open" | "file_read" | "file_write" | "file_close"
-            | "malloc" | "once_show_int" | "once_show_bool" | "once_runtime_load_length"
-            | "once_runtime_recv" | "once_runtime_await" | "once_runtime_await_group"
-            | "once_runtime_capture_error_context" => (&[types::I64], &[types::I64]),
+            | "malloc" | "once_show_int" | "once_show_bool"
+            | "once_show_array_int" | "once_show_array_float" | "once_show_array_bool" | "once_show_array_text"
+            | "once_runtime_load_length" | "once_runtime_recv" | "once_runtime_await"
+            | "once_runtime_await_group" | "once_runtime_capture_error_context" => (&[types::I64], &[types::I64]),
             "free" => (&[types::I64], &[]),
             "once_runtime_create_group" => (&[], &[types::I64]),
             "once_join_text" | "once_same_text" | "once_compare_text"
@@ -859,8 +861,14 @@ impl RealCraneliftCodegen {
                             builder.def_var(var, arg_values[0]);
                             return Ok(());
                         }
+                        HirType::Array(element, _) => match element.as_ref() {
+                            HirType::Float => "once_show_array_float",
+                            HirType::Bool => "once_show_array_bool",
+                            HirType::Str => "once_show_array_text",
+                            _ => "once_show_array_int",
+                        },
                         _ => return Err(RealCodegenError::InvalidProgram(
-                            "`show` needs a value that is known to be Int, Float, Bool or Str; \
+                            "`show` needs a value that is known to be Int, Float, Bool, Str or an array of them; \
                              a parameter needs a type annotation".to_string()
                         )),
                     };

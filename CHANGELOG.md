@@ -15,7 +15,7 @@ Once has no releases yet.
 - Releases are created manually from the CI-built, CI-tested archives for the current `main` commit after checking the version and tag; pushing a tag alone no longer builds or publishes a release.
 - The compiler pipeline: lexer, parser, name resolution, type and effect checking, linearity checking, region inference, MIR and Cranelift code generation for small programs. Tests compile, link and run programs.
 - `once run` runs the program, and `once build` makes an executable. Both link with the system's linker, on Linux, macOS and Windows.
-- `print` comes with Once, and `show` turns a number or a `Bool` into text.
+- `print` comes with Once, and `show` turns a number, a `Bool`, text or an array of those into text.
 - `return` works inside an `if`, a loop or a `match` (including directly in a match arm), and `&&` and `||` stop when the left side decides the result.
 - Match exhaustiveness is checked for `Bool`, enums, numbers and strings; a guarded arm does not count as a catch-all.
 - `+` joins strings, comparisons order them by character bytes, and `[1, 2, 3]` makes an array. Array elements of a mutable array can be assigned (`xs[i] = value`) with runtime bounds checks, and `==`/`!=` compare arrays structurally (including strings and floats).
