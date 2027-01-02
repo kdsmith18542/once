@@ -9,7 +9,7 @@
 
 use once_hir::*;
 use super::{Type, SourceSpan};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt;
 use thiserror::Error;
 
@@ -51,7 +51,7 @@ impl EffectError {
 }
 
 /// Effect labels for different operations (aligned with ONCE-003 spec)
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum EffectLabel {
     /// I/O operations (file, network, console)
     Io,
@@ -191,24 +191,188 @@ impl EffectEnv {
 /// Effect checker for Once programs
 pub struct EffectChecker {
     pub env: EffectEnv,
+    /// Final effect row for every declared function (annotated or inferred).
+    pub function_effects: BTreeMap<String, EffectRow>,
     errors: Vec<EffectError>,
+}
+
+fn collect_functions(hir: &HirProgram) -> Vec<&HirFnDecl> {
+    let mut functions = Vec::new();
+    for item in &hir.items {
+        match item {
+            HirItem::FnDecl(f) => functions.push(f),
+            HirItem::TraitDecl(t) => functions.extend(t.methods.iter()),
+            HirItem::ImplBlock(i) => functions.extend(i.methods.iter()),
+            _ => {}
+        }
+    }
+    functions
 }
 
 impl EffectChecker {
     pub fn new() -> Self {
         Self {
             env: EffectEnv::new(),
+            function_effects: BTreeMap::new(),
             errors: Vec::new(),
         }
     }
 
+    fn effect_label(name: &str) -> EffectLabel {
+        match name {
+            "io" => EffectLabel::Io,
+            "spawn" => EffectLabel::Spawn,
+            "time" => EffectLabel::Time,
+            "net" => EffectLabel::Net,
+            "ffi" => EffectLabel::Ffi,
+            "nondet" => EffectLabel::NonDet,
+            other => EffectLabel::Custom(other.to_string()),
+        }
+    }
+
+    fn declared_effect_row(&self, fn_decl: &HirFnDecl) -> EffectRow {
+        let mut declared = EffectRow::Empty;
+        if let Some(effects_row) = &fn_decl.effects {
+            for effect_name in &effects_row.effects {
+                if effect_name == "pure" {
+                    continue;
+                }
+                let label = Self::effect_label(effect_name);
+                declared = self.union_effect_rows(
+                    declared,
+                    EffectRow::Single { label, ty: Type::Unit },
+                );
+            }
+        }
+        self.canonical_effect_row(declared)
+    }
+
+    fn effect_set(&self, row: &EffectRow) -> BTreeSet<EffectLabel> {
+        let mut labels = BTreeSet::new();
+        match row {
+            EffectRow::Empty => {}
+            EffectRow::Single { label, .. } => {
+                labels.insert(label.clone());
+            }
+            EffectRow::Cons { label, tail, .. } => {
+                labels.insert(label.clone());
+                labels.extend(self.effect_set(tail));
+            }
+            EffectRow::Var(_) => {}
+            EffectRow::Union(left, right) | EffectRow::Intersection(left, right) => {
+                labels.extend(self.effect_set(left));
+                labels.extend(self.effect_set(right));
+            }
+        }
+        labels
+    }
+
+    fn canonical_effect_row(&self, row: EffectRow) -> EffectRow {
+        let mut canonical = EffectRow::Empty;
+        for label in self.effect_set(&row) {
+            canonical = self.union_effect_rows(
+                canonical,
+                EffectRow::Single { label, ty: Type::Unit },
+            );
+        }
+        canonical
+    }
+
+    /// Whether `function`'s final effect row contains `effect`.
+    pub fn has_effect(&self, function: &str, effect: &EffectLabel) -> bool {
+        self.function_effects
+            .get(function)
+            .is_some_and(|row| self.effect_set(row).contains(effect))
+    }
+
     pub fn check(&mut self, hir: &HirProgram) -> Result<(), Vec<EffectError>> {
-        // Check effects for all items
+        let functions = collect_functions(hir);
+
+        // Module-level lets are evaluated in the shared environment.
+        let mut global_env = self.env.clone();
         for item in &hir.items {
-            self.check_item(item)?;
+            if let HirItem::LetDecl(let_decl) = item {
+                let effects = self.check_expr(&let_decl.value, &mut global_env)?;
+                let effects = self.canonical_effect_row(effects);
+                global_env.bindings.insert(let_decl.name.clone(), effects);
+            }
+        }
+        self.env = global_env;
+
+        for function in &functions {
+            let declared = self.declared_effect_row(function);
+            self.function_effects.insert(function.name.clone(), declared);
         }
 
-        // Solve effect constraints
+        // Infer unannotated private functions to a fixed point so called
+        // functions contribute their effects transitively.
+        let max_iterations = functions.len().max(1) + 2;
+        for _ in 0..max_iterations {
+            let mut changed = false;
+            for function in &functions {
+                let body_effects = self.infer_body_effects(function)?;
+                let target = if function.effects.is_some() {
+                    self.declared_effect_row(function)
+                } else {
+                    self.canonical_effect_row(body_effects)
+                };
+                let previous = self
+                    .function_effects
+                    .get(&function.name)
+                    .cloned()
+                    .unwrap_or(EffectRow::Empty);
+                if self.effect_set(&previous) != self.effect_set(&target) {
+                    self.function_effects.insert(function.name.clone(), target);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+
+        // Validate every function against its declared effects (or the
+        // public-function requirement to declare effects explicitly).
+        for function in &functions {
+            let body_effects = self.canonical_effect_row(self.infer_body_effects(function)?);
+            let span = function.span.map(|hs| SourceSpan {
+                start: hs.start,
+                end: hs.end,
+                line: hs.line,
+                column: hs.column,
+            });
+            if function.is_public && function.effects.is_none() {
+                if !self.effect_set(&body_effects).is_empty() {
+                    self.errors.push(EffectError::UnhandledEffect {
+                        name: format!(
+                            "Exported function '{}' must declare effects explicitly. Use '!effects' annotation.",
+                            function.name
+                        ),
+                        span,
+                    });
+                }
+            } else if function.effects.is_some() {
+                let declared = self.declared_effect_row(function);
+                if !self.effect_set(&body_effects).is_subset(&self.effect_set(&declared)) {
+                    self.errors.push(EffectError::UnhandledEffect {
+                        name: format!(
+                            "Function '{}' has unhandled effects. Body effects: {}, Declared: {}",
+                            function.name, body_effects, declared
+                        ),
+                        span,
+                    });
+                }
+            }
+        }
+
+        // Store the final inferred rows for unannotated functions.
+        for function in &functions {
+            if function.effects.is_none() {
+                let body = self.canonical_effect_row(self.infer_body_effects(function)?);
+                self.function_effects.insert(function.name.clone(), body);
+            }
+        }
+
         self.solve_constraints()?;
 
         if self.errors.is_empty() {
@@ -218,236 +382,148 @@ impl EffectChecker {
         }
     }
 
-    fn check_item(&mut self, item: &HirItem) -> Result<(), Vec<EffectError>> {
-        match item {
-            HirItem::FnDecl(fn_decl) => self.check_fn_decl(fn_decl),
-            HirItem::LetDecl(let_decl) => self.check_let_decl(let_decl),
-            HirItem::TypeDecl(_) => Ok(()),
-            HirItem::StructDecl(_) => Ok(()),
-            HirItem::TraitDecl(trait_decl) => {
-                for method in &trait_decl.methods {
-                    self.check_fn_decl(method)?;
-                }
-                Ok(())
-            }
-            HirItem::ImplBlock(impl_block) => {
-                for method in &impl_block.methods {
-                    self.check_fn_decl(method)?;
-                }
-                Ok(())
-            }
-        }
-    }
-
-    fn check_fn_decl(&mut self, fn_decl: &HirFnDecl) -> Result<(), Vec<EffectError>> {
-        // Create new environment for function
+    fn infer_body_effects(&self, fn_decl: &HirFnDecl) -> Result<EffectRow, Vec<EffectError>> {
         let mut fn_env = self.env.clone();
-        
-        // Lower declared effects
-        let mut declared_effects = EffectRow::Empty;
-        if let Some(effects_row) = &fn_decl.effects {
-            for effect_name in &effects_row.effects {
-                let label = match effect_name.as_str() {
-                    "io" => EffectLabel::Io,
-                    "spawn" => EffectLabel::Spawn,
-                    "time" => EffectLabel::Time,
-                    "net" => EffectLabel::Net,
-                    "pure" => continue,
-                    _ => EffectLabel::Custom(effect_name.clone()),
-                };
-                declared_effects = self.union_effect_rows(declared_effects, EffectRow::Single { label, ty: Type::Unit });
-            }
-        }
-
-        // Check function body for effects
-        let body_effects = self.check_block(&fn_decl.body, &mut fn_env)?;
-
-        // ONCE-003 §2.3: Exported (public) functions MUST declare effects explicitly.
-        // Private functions may infer their effects.
-        if fn_decl.is_public && fn_decl.effects.is_none() {
-            // Check if the body has any non-trivial effects
-            let has_effects = !matches!(body_effects, EffectRow::Empty);
-            if has_effects {
-                self.errors.push(EffectError::UnhandledEffect {
-                    name: format!("Exported function '{}' must declare effects explicitly. Use '!effects' annotation.", fn_decl.name),
-                    span: fn_decl.span.map(|hs| SourceSpan { start: hs.start, end: hs.end, line: hs.line, column: hs.column }),
-                });
-                return Ok(());
-            }
-        }
-
-        // Validate that body effects are allowed by declared effects
-        if !self.subsumes_effect_rows(&declared_effects, &body_effects) {
-            self.errors.push(EffectError::UnhandledEffect {
-                name: format!("Function '{}' has unhandled effects. Body effects: {}, Declared: {}", 
-                    fn_decl.name, body_effects, declared_effects),
-                span: fn_decl.span.map(|hs| SourceSpan { start: hs.start, end: hs.end, line: hs.line, column: hs.column }),
-            });
-        }
-        
-        // Add effect constraints
-        self.env.constraints.extend(fn_env.constraints);
-        self.env.row_vars.extend(fn_env.row_vars);
-
-        Ok(())
+        self.check_block(&fn_decl.body, &mut fn_env)
     }
 
-    fn check_let_decl(&mut self, let_decl: &HirLetDecl) -> Result<(), Vec<EffectError>> {
-        // Check the value expression for effects
-        let value_effects = self.check_expr(&let_decl.value)?;
-        
-        // Add binding to environment
-        self.env.bindings.insert(let_decl.name.clone(), value_effects);
-
-        Ok(())
-    }
-
-    fn check_block(&mut self, block: &HirBlock, env: &mut EffectEnv) -> Result<EffectRow, Vec<EffectError>> {
+    fn check_block(&self, block: &HirBlock, env: &mut EffectEnv) -> Result<EffectRow, Vec<EffectError>> {
         let mut combined_effects = EffectRow::Empty;
-        
+
         for stmt in &block.statements {
             let stmt_effects = self.check_stmt(stmt, env)?;
             combined_effects = self.union_effect_rows(combined_effects, stmt_effects);
         }
-        
+
         Ok(combined_effects)
     }
 
-    fn check_stmt(&mut self, stmt: &HirStmt, env: &mut EffectEnv) -> Result<EffectRow, Vec<EffectError>> {
+    fn check_stmt(&self, stmt: &HirStmt, env: &mut EffectEnv) -> Result<EffectRow, Vec<EffectError>> {
         match stmt {
             HirStmt::Let(let_stmt) => {
-                let value_effects = self.check_expr(&let_stmt.value)?;
-                
-                // Add binding to environment
+                let value_effects = self.check_expr(&let_stmt.value, env)?;
+                let value_effects = self.canonical_effect_row(value_effects);
                 env.bindings.insert(let_stmt.name.clone(), value_effects.clone());
-                
                 Ok(value_effects)
             }
             HirStmt::Return(return_stmt) => {
                 if let Some(expr) = &return_stmt.value {
-                    self.check_expr(expr)
+                    self.check_expr(expr, env)
                 } else {
                     Ok(EffectRow::Empty)
                 }
             }
-            HirStmt::Expr(expr) => self.check_expr(expr),
+            HirStmt::Expr(expr) => self.check_expr(expr, env),
             HirStmt::Continue(_) | HirStmt::Break(_) => Ok(EffectRow::Empty),
             HirStmt::Using(using_stmt) => {
-                // Check init expression effects
-                let _init_effects = self.check_expr(&using_stmt.init)?;
-                // Check body effects - just check, ignore return for now
-                for stmt in &using_stmt.body.statements {
-                    let _stmt_effects = self.check_stmt(stmt, env)?;
-                }
-                // For now, return empty effect row
-                Ok(EffectRow::Empty)
+                let init_effects = self.check_expr(&using_stmt.init, env)?;
+                env.bindings.insert(using_stmt.name.clone(), init_effects.clone());
+                let mut body_env = env.clone();
+                let body_effects = self.check_block(&using_stmt.body, &mut body_env)?;
+                Ok(self.union_effect_rows(init_effects, body_effects))
             }
         }
     }
 
-    fn check_expr(&mut self, expr: &HirExpr) -> Result<EffectRow, Vec<EffectError>> {
+    fn check_expr(&self, expr: &HirExpr, env: &mut EffectEnv) -> Result<EffectRow, Vec<EffectError>> {
         match expr {
             HirExpr::Literal(_, _) => Ok(EffectRow::Empty),
             HirExpr::Ident(name, _) => {
-                if let Some(effects) = self.env.bindings.get(name) {
+                if let Some(effects) = env.bindings.get(name) {
                     Ok(effects.clone())
                 } else {
                     Ok(EffectRow::Empty)
                 }
             }
             HirExpr::Call { function, args, .. } => {
-                // Check arguments for effects
                 let mut arg_effects = EffectRow::Empty;
                 for arg in args {
-                    let arg_effect = self.check_expr(arg)?;
+                    let arg_effect = self.check_expr(arg, env)?;
                     arg_effects = self.union_effect_rows(arg_effects, arg_effect);
                 }
-                
-                // Function calls may have effects
+
                 let call_effects = match function.as_str() {
-                    "spawn" => EffectRow::Single {
+                    "spawn" | "await" => EffectRow::Single {
                         label: EffectLabel::Spawn,
                         ty: Type::Unit,
                     },
-                    "await" => EffectRow::Single {
-                        label: EffectLabel::Spawn,
-                        ty: Type::Unit,
-                    },
-                    "send" | "recv" => EffectRow::Single {
+                    "send" | "recv" | "print" => EffectRow::Single {
                         label: EffectLabel::Io,
                         ty: Type::Unit,
                     },
-                    _ => EffectRow::Empty,
+                    _ => self
+                        .function_effects
+                        .get(function)
+                        .cloned()
+                        .unwrap_or(EffectRow::Empty),
                 };
-                
+
                 Ok(self.union_effect_rows(arg_effects, call_effects))
             }
-            HirExpr::Unary { operand, .. } => self.check_expr(operand),
+            HirExpr::Unary { operand, .. } => self.check_expr(operand, env),
             HirExpr::Binary { left, op: _, right, .. } => {
-                let left_effects = self.check_expr(left)?;
-                let right_effects = self.check_expr(right)?;
+                let left_effects = self.check_expr(left, env)?;
+                let right_effects = self.check_expr(right, env)?;
                 Ok(self.union_effect_rows(left_effects, right_effects))
             }
-            HirExpr::Block(block, _) => self.check_block(block, &mut self.env.clone()),
+            HirExpr::Block(block, _) => {
+                let mut block_env = env.clone();
+                self.check_block(block, &mut block_env)
+            }
             HirExpr::If { condition, then_branch, else_branch, .. } => {
-                let cond_effects = self.check_expr(condition)?;
-                let then_effects = self.check_block(then_branch, &mut self.env.clone())?;
-                
+                let cond_effects = self.check_expr(condition, env)?;
+                let mut then_env = env.clone();
+                let then_effects = self.check_block(then_branch, &mut then_env)?;
                 let mut combined = self.union_effect_rows(cond_effects, then_effects);
-                
                 if let Some(else_expr) = else_branch {
-                    let else_effects = self.check_expr(else_expr)?;
+                    let mut else_env = env.clone();
+                    let else_effects = self.check_expr(else_expr, &mut else_env)?;
                     combined = self.union_effect_rows(combined, else_effects);
                 }
-                
                 Ok(combined)
             }
-            HirExpr::Match { expr, arms, .. } => {
-                let mut combined = self.check_expr(expr)?;
-                
+            HirExpr::Match { expr: scrutinee, arms, .. } => {
+                let mut combined = self.check_expr(scrutinee, env)?;
                 for arm in arms {
-                    let arm_effects = self.check_expr(&arm.body)?;
+                    let mut arm_env = env.clone();
+                    let arm_effects = self.check_expr(&arm.body, &mut arm_env)?;
                     combined = self.union_effect_rows(combined, arm_effects);
                 }
-                
                 Ok(combined)
             }
             HirExpr::For { item: _, collection, body, .. } => {
-                let coll_effects = self.check_expr(collection)?;
-                let body_effects = self.check_block(body, &mut self.env.clone())?;
-                
+                let coll_effects = self.check_expr(collection, env)?;
+                let mut body_env = env.clone();
+                let body_effects = self.check_block(body, &mut body_env)?;
                 Ok(self.union_effect_rows(coll_effects, body_effects))
             }
             HirExpr::Array { elements, .. } => {
                 let mut effects = EffectRow::Empty;
                 for element in elements {
-                    let element_effects = self.check_expr(element)?;
+                    let element_effects = self.check_expr(element, env)?;
                     effects = self.union_effect_rows(effects, element_effects);
                 }
                 Ok(effects)
             }
             HirExpr::Index { base, index, .. } => {
-                let base_effects = self.check_expr(base)?;
-                let index_effects = self.check_expr(index)?;
+                let base_effects = self.check_expr(base, env)?;
+                let index_effects = self.check_expr(index, env)?;
                 Ok(self.union_effect_rows(base_effects, index_effects))
             }
-            HirExpr::Try(inner, _) => {
-                self.check_expr(inner)
-            }
+            HirExpr::Try(inner, _) => self.check_expr(inner, env),
             HirExpr::Struct { name: _, fields, .. } => {
                 let mut effects = EffectRow::Empty;
                 for (_, val) in fields {
-                    let val_effects = self.check_expr(val)?;
+                    let val_effects = self.check_expr(val, env)?;
                     effects = self.union_effect_rows(effects, val_effects);
                 }
                 Ok(effects)
             }
-            HirExpr::FieldAccess { base, field: _, .. } => {
-                self.check_expr(base)
-            }
+            HirExpr::FieldAccess { base, field: _, .. } => self.check_expr(base, env),
             HirExpr::While { condition, body, .. } => {
-                let cond_effects = self.check_expr(condition)?;
-                let body_effects = self.check_block(body, &mut self.env.clone())?;
+                let cond_effects = self.check_expr(condition, env)?;
+                let mut body_env = env.clone();
+                let body_effects = self.check_block(body, &mut body_env)?;
                 Ok(self.union_effect_rows(cond_effects, body_effects))
             }
         }
@@ -605,14 +681,16 @@ impl EffectInferencer {
     }
 
     pub fn infer(&mut self, hir: &HirProgram) -> Result<EffectfulType, Vec<EffectError>> {
-        // Infer effects for the main function
-        let _ = self.checker.check(hir)?;
-        
-        // For now, return a simple effectful type
-        // In a full implementation, this would infer the actual effects
+        self.checker.check(hir)?;
+        let effects = self
+            .checker
+            .function_effects
+            .get("main")
+            .cloned()
+            .unwrap_or(EffectRow::Empty);
         Ok(EffectfulType {
             base_type: Type::Unit,
-            effects: EffectRow::Empty,
+            effects,
         })
     }
 }

@@ -83,3 +83,78 @@ fn test_empty_effect_row() {
     assert!(!checker.contains_effect(&row, &EffectLabel::Io));
     assert!(!checker.contains_effect(&row, &EffectLabel::Spawn));
 }
+
+fn check_source(source: &str) -> (Result<(), Vec<once_ty::effects::EffectError>>, EffectChecker) {
+    let ast = once_parse::OnceParser::parse(once_lex::Lexer::new(source).collect()).expect("parse");
+    let hir = once_hir::HirBuilder::new().build(ast).expect("hir");
+    let mut checker = EffectChecker::new();
+    let result = checker.check(&hir);
+    (result, checker)
+}
+
+#[test]
+fn print_counts_as_io_and_private_functions_infer_effects() {
+    let (result, checker) = check_source("fn main() -> Unit { print(\"hello\") }");
+    assert!(result.is_ok(), "{result:?}");
+    assert!(checker.has_effect("main", &EffectLabel::Io));
+}
+
+#[test]
+fn callers_inherit_effects_transitively() {
+    let (result, checker) = check_source(
+        "fn leaf() -> Unit { print(\"hello\") }
+         fn middle() -> Unit { leaf() }
+         fn main() -> Unit { middle() }",
+    );
+    assert!(result.is_ok(), "{result:?}");
+    for name in ["leaf", "middle", "main"] {
+        assert!(checker.has_effect(name, &EffectLabel::Io), "{name}: {:?}", checker.function_effects);
+    }
+}
+
+#[test]
+fn exported_functions_must_declare_effects() {
+    let (result, _) = check_source("export fn hello() -> Unit { print(\"hello\") }");
+    assert!(result.is_err());
+    assert!(result.unwrap_err().iter().any(|error| matches!(
+        error,
+        once_ty::effects::EffectError::UnhandledEffect { .. }
+    )));
+}
+
+#[test]
+fn declared_effects_must_cover_transitive_calls() {
+    let (result, _) = check_source(
+        "fn helper() -> Unit { print(\"hello\") }
+         fn caller() -> Unit !spawn { helper() }",
+    );
+    assert!(result.is_err());
+    assert!(result.unwrap_err().iter().any(|error| matches!(
+        error,
+        once_ty::effects::EffectError::UnhandledEffect { .. }
+    )));
+}
+
+#[test]
+fn declared_effects_cover_transitive_calls() {
+    let (result, checker) = check_source(
+        "export fn run() -> Unit !io { helper() }
+         fn helper() -> Unit { print(\"hello\") }",
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert!(checker.has_effect("run", &EffectLabel::Io));
+    assert!(checker.has_effect("helper", &EffectLabel::Io));
+}
+
+#[test]
+fn let_bindings_carry_effects_and_recursion_converges() {
+    let (result, checker) = check_source(
+        "fn countdown(n: Int) -> Unit {
+             if n > 0 { print(\"tick\") countdown(n - 1) }
+         }
+         fn main() -> Unit { let x = countdown(2) }",
+    );
+    assert!(result.is_ok(), "{result:?}");
+    assert!(checker.has_effect("countdown", &EffectLabel::Io));
+    assert!(checker.has_effect("main", &EffectLabel::Io));
+}

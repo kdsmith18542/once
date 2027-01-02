@@ -5,6 +5,7 @@ Once has no releases yet.
 ## Unreleased
 
 - `once fmt` preserves operator precedence, unary/postfix grouping, visibility modifiers and statement boundaries; `once fmt --check` reports unformatted files without writing. Parenthesized uppercase identifiers and match scrutinees now round-trip through the parser and formatter.
+- Effect checking now counts effects of called functions transitively (including recursion to a fixed point), treats `print` as I/O, enforces declared effects on exported and annotated functions, and reports inferred function effects in `once effects` and `once analyze`.
 - `once goal eject` parses `spec`/`constraints`/`examples` clauses, verifies a candidate (or `--solver http` synthesis) through the compiler pipeline, MIR checks and example execution, and writes `*.ejected.onc` only on success. Failed synthesis is an error; `--solver stub` is explicit opt-in.
 - Dependencies updated and unused ones removed: `logos` 0.16, `thiserror` 2, `sha2` 0.11, `reqwest` 0.13, `bincode` 2, `time` instead of `chrono`, and no wasmtime/wasmparser in `once-wasm`.
 - CI packages the compiler for Linux x64, Linux ARM64, Windows x64, macOS x64 and macOS ARM64 on every run, verifies checksums and archive contents, smoke-tests packaged binaries on native platforms and gates dependency audits. A nightly Apple silicon workflow tests and packages `aarch64-apple-darwin`.
