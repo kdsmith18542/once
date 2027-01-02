@@ -758,22 +758,64 @@ impl MirGenerator {
                 });
             }
             HirExpr::Binary { left, op: HirBinaryOp::Assign, right, .. } => {
-                let HirExpr::Ident(name, _) = left.as_ref() else {
-                    return Err(vec![MirError::GenerationFailed(
-                        "only variables can be assigned to".to_string()
-                    )]);
-                };
-                let Some(Some(local)) = self.lookup(name).cloned() else {
-                    return Err(vec![MirError::GenerationFailed(format!(
-                        "`{}` is not a local variable", name
-                    ))]);
-                };
-                statements.extend(self.generate_expr(right, temp_count)?);
-                statements.push(MirStmt {
-                    op: MirOp::Move { from: MirLocation::Temp(*temp_count - 1), to: local },
-                    span: Span::new(0, 0, 0, 0),
-                    region: None,
-                });
+                match left.as_ref() {
+                    HirExpr::Ident(name, _) => {
+                        let Some(Some(local)) = self.lookup(name).cloned() else {
+                            return Err(vec![MirError::GenerationFailed(format!(
+                                "`{}` is not a local variable", name
+                            ))]);
+                        };
+                        statements.extend(self.generate_expr(right, temp_count)?);
+                        statements.push(MirStmt {
+                            op: MirOp::Move { from: MirLocation::Temp(*temp_count - 1), to: local },
+                            span: Span::new(0, 0, 0, 0),
+                            region: None,
+                        });
+                    }
+                    HirExpr::Index { base, index, .. } => {
+                        statements.extend(self.generate_expr(base, temp_count)?);
+                        let base_temp = MirLocation::Temp(*temp_count - 1);
+                        statements.extend(self.generate_expr(index, temp_count)?);
+                        let index_temp = MirLocation::Temp(*temp_count - 1);
+                        let length_temp = MirLocation::Temp(*temp_count);
+                        *temp_count += 1;
+                        statements.push(MirStmt {
+                            op: MirOp::LoadLength {
+                                base: base_temp.clone(),
+                                dest: length_temp.clone(),
+                            },
+                            span: Span::new(0, 0, 0, 0),
+                            region: None,
+                        });
+                        statements.push(MirStmt {
+                            op: MirOp::BoundsCheck {
+                                index: index_temp.clone(),
+                                bound: length_temp,
+                                proven: false,
+                            },
+                            span: Span::new(0, 0, 0, 0),
+                            region: None,
+                        });
+                        statements.extend(self.generate_expr(right, temp_count)?);
+                        let value_temp = MirLocation::Temp(*temp_count - 1);
+                        statements.push(MirStmt {
+                            op: MirOp::Move {
+                                from: value_temp,
+                                to: MirLocation::Index {
+                                    base: Box::new(base_temp),
+                                    index: Box::new(index_temp),
+                                },
+                            },
+                            span: Span::new(0, 0, 0, 0),
+                            region: None,
+                        });
+                    }
+                    _ => {
+                        return Err(vec![MirError::GenerationFailed(
+                            "only variables and array elements can be assigned to".to_string()
+                        )]);
+                    }
+                }
                 // An assignment has the value Unit
                 statements.push(MirStmt {
                     op: MirOp::LoadLiteral { value: MirValue::Unit, dest: MirLocation::Temp(*temp_count) },

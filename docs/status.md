@@ -6,13 +6,14 @@ Once is an experiment in early development. The front end covers much of the gra
 
 - `once build` compiles programs with functions, recursion, `let` and `var` variables, integers, floats, strings, arrays, comparisons, `if`, `while`, `for`, `break`, `continue` and `match` to an executable or an object file.
 - `once run` compiles a program and runs it. Programs run on Linux, macOS and Windows.
+- `match` checks `Bool` and enum cases for exhaustiveness, and requires a catch-all arm for number and string matches.
 - `print` writes a line of text. `show` turns an `Int`, `Float`, `Bool` or `Str` into text, as in `print(show(42))`.
 - The exit code is the value of `main`, or 0 when `main` returns `Unit`. `main` takes no parameters.
-- `return` leaves a function from anywhere in its body.
+- `return` leaves a function from anywhere in its body, including directly from a `match` arm (`0 => return 1`).
 - `&&` and `||` evaluate the right side only when the left side doesn't decide the result.
-- `+` joins two strings, and `==` and `!=` compare strings by their characters.
+- `+` joins two strings, and `==`, `!=`, `<`, `<=`, `>`, `>=` compare strings by their characters.
 - `[1, 2, 3]` makes an array. Its type is `[Int; 3]`, and arrays of different lengths have different types.
-- Array reads are checked at run time, and an index outside the array stops the program.
+- Array reads and assignments are checked at run time, and an index outside the array stops the program. `==` and `!=` compare arrays structurally.
 - `once parse`, `hir`, `typecheck`, `effects`, `linearity`, `regions` and `mir` show the result of each compiler stage.
 - The linearity check catches direct reuse of a linear value, and one that is never used.
 - `once goal eject` verifies a candidate implementation against a `goal` declaration's signature, type/effect/linearity/region/MIR checks and executable examples before writing `*.ejected.onc`. Any failure writes nothing. `--solver stub` is an explicit placeholder and `--solver http` uses a configured HTTPS OpenAI-compatible endpoint.
@@ -24,11 +25,8 @@ Of the files in [`examples`](../examples), `hello_world.onc`, `simple_async.onc`
 
 Language and code generation:
 
-- Array elements and struct fields can't be assigned to. Arrays can't be compared, joined or shown.
-- Strings can't be ordered with `<` or `>`.
-- `return` is a statement, so a `match` arm needs braces around it: `0 => { return 1 }`.
+- Struct fields can't be assigned to. Arrays can't be joined or shown.
 - `+`, `-`, `*` and `/` don't work on values of a type parameter. `+`, `==` and `!=` need an operand whose type is known, so a parameter may need a type annotation.
-- A `match` on numbers or strings isn't checked for missing cases unless every arm returns.
 - `%` takes only `Int` values, and a `Float` can't be passed to a generic function.
 - `print` and `show` are functions. There are no methods, so `value.show()` from the specification doesn't work.
 - Programs can't read input or files, and can't use tasks or channels.

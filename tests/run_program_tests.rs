@@ -21,8 +21,34 @@ use std::time::{Duration, Instant};
 /// `print`, and the array length function from once-runtime.
 const SUPPORT_C: &str = r#"
 #include <stdio.h>
+#include <string.h>
 long print(const char *s) { puts(s); fflush(stdout); return 0; }
 long once_runtime_load_length(long array) { return ((long *)array)[1]; }
+long once_same_array_int(long a, long b) {
+    long *x = (long *)a, *y = (long *)b;
+    if (x[1] != y[1]) return 0;
+    for (long i = 0; i < x[1]; i++) if (x[2 + i] != y[2 + i]) return 0;
+    return 1;
+}
+long once_same_array_float(long a, long b) {
+    long *x = (long *)a, *y = (long *)b;
+    if (x[1] != y[1]) return 0;
+    for (long i = 0; i < x[1]; i++) {
+        double dx, dy;
+        memcpy(&dx, &x[2 + i], 8);
+        memcpy(&dy, &y[2 + i], 8);
+        if (dx != dy) return 0;
+    }
+    return 1;
+}
+long once_same_array_text(long a, long b) {
+    long *x = (long *)a, *y = (long *)b;
+    if (x[1] != y[1]) return 0;
+    for (long i = 0; i < x[1]; i++) {
+        if (strcmp((const char *)x[2 + i], (const char *)y[2 + i]) != 0) return 0;
+    }
+    return 1;
+}
 "#;
 
 /// Calls a Once function from C with an array. The layout is a two-word header (the second word is the length), then the elements.
@@ -388,6 +414,44 @@ fn array_reads_out_of_bounds_trap() {
         assert_eq!(outcome.signal, Some(SIGILL), "index {index} printed {:?}", outcome.stdout);
         assert_eq!(outcome.stdout, "");
     }
+}
+
+#[test]
+fn array_elements_can_be_assigned() {
+    assert_int(
+        "fn run() -> Int { var xs = [1, 2, 3] xs[0] = 10 xs[2] = xs[0] + 5 return xs[0] + xs[1] + xs[2] }",
+        27,
+    );
+    assert_int(
+        "fn run() -> Int { var xs = [1.5, 2.5] xs[1] = 3.5 if xs[0] < xs[1] { 1 } else { 0 } }",
+        1,
+    );
+    let outcome = run("fn main() -> Int { var xs = [1, 2] let i = 2 xs[i] = 9 return 0 }");
+    assert_eq!(outcome.signal, Some(SIGILL), "out-of-bounds assignment should trap");
+    assert_eq!(outcome.stdout, "");
+}
+
+#[test]
+fn arrays_compare_structurally() {
+    assert_int(
+        "fn run() -> Int {
+            let a = [1, 2, 3] let b = [1, 2, 3] let c = [1, 2, 4]
+            if a == b && a != c && [1.5, 2.5] == [1.5, 2.5] { 1 } else { 0 }
+        }",
+        1,
+    );
+}
+
+#[test]
+fn assigning_array_elements_requires_a_mutable_array() {
+    assert_rejected(
+        "fn main() -> Int { let xs = [1, 2] xs[0] = 3 return 0 }",
+        "type: [AssignToImmutable",
+    );
+    assert_rejected(
+        "fn f(xs: [Int; 2]) -> Int { xs[0] = 3 return 0 } fn main() -> Int { return 0 }",
+        "type: [AssignToImmutable",
+    );
 }
 
 #[test]

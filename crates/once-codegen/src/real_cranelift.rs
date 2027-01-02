@@ -27,7 +27,8 @@ const ARRAY_HEADER_SIZE: i32 = 16;
 /// `once-cli/program-runtime`, and the C library.
 const PROGRAM_RUNTIME: &[&str] = &[
     "print", "once_show_int", "once_show_float", "once_show_bool", "once_join_text", "once_same_text",
-    "once_runtime_load_length", "malloc", "free",
+    "once_compare_text", "once_runtime_load_length", "once_same_array_int", "once_same_array_float",
+    "once_same_array_text", "malloc", "free",
 ];
 
 /// Code generation errors for the real Cranelift backend.
@@ -256,7 +257,9 @@ impl RealCraneliftCodegen {
             | "once_runtime_capture_error_context" => (&[types::I64], &[types::I64]),
             "free" => (&[types::I64], &[]),
             "once_runtime_create_group" => (&[], &[types::I64]),
-            "once_join_text" | "once_same_text" | "once_runtime_send" | "once_runtime_spawn" => (&[types::I64; 2], &[types::I64]),
+            "once_join_text" | "once_same_text" | "once_compare_text"
+            | "once_same_array_int" | "once_same_array_float" | "once_same_array_text"
+            | "once_runtime_send" | "once_runtime_spawn" => (&[types::I64; 2], &[types::I64]),
             "once_runtime_spawn_in_group" => (&[types::I64; 3], &[types::I64]),
             _ => return Err(RealCodegenError::UnsupportedOp(format!("Unknown function: {}", name))),
         };
@@ -467,7 +470,7 @@ impl RealCraneliftCodegen {
         builder.ins().uextend(types::I64, cmp)
     }
 
-    /// Operations on text: joining, and comparing the characters.
+    /// Operations on text: joining and comparing characters.
     fn text_binop(
         &mut self,
         builder: &mut FunctionBuilder,
@@ -478,7 +481,51 @@ impl RealCraneliftCodegen {
         let name = match op {
             MirBinOp::Add => "once_join_text",
             MirBinOp::Eq | MirBinOp::Ne => "once_same_text",
+            MirBinOp::Lt | MirBinOp::Le | MirBinOp::Gt | MirBinOp::Ge => "once_compare_text",
             _ => return Err(RealCodegenError::UnsupportedOp(format!("{:?} on Str values", op))),
+        };
+        let func_ref = self.import(builder, name)?;
+        let call = builder.ins().call(func_ref, &[lhs, rhs]);
+        let result = builder.func.dfg.first_result(call);
+        match op {
+            MirBinOp::Add => Ok(result),
+            MirBinOp::Eq => Ok(result),
+            MirBinOp::Ne => Ok(builder.ins().bxor_imm(result, 1)),
+            MirBinOp::Lt | MirBinOp::Le | MirBinOp::Gt | MirBinOp::Ge => {
+                let condition = match op {
+                    MirBinOp::Lt => IntCC::SignedLessThan,
+                    MirBinOp::Le => IntCC::SignedLessThanOrEqual,
+                    MirBinOp::Gt => IntCC::SignedGreaterThan,
+                    MirBinOp::Ge => IntCC::SignedGreaterThanOrEqual,
+                    _ => unreachable!(),
+                };
+                let zero = builder.ins().iconst(types::I64, 0);
+                let cmp = builder.ins().icmp(condition, result, zero);
+                Ok(builder.ins().uextend(types::I64, cmp))
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    /// Structural equality for arrays, chosen by element type.
+    fn array_binop(
+        &mut self,
+        builder: &mut FunctionBuilder,
+        op: &MirBinOp,
+        array_type: &HirType,
+        lhs: Value,
+        rhs: Value,
+    ) -> Result<Value, RealCodegenError> {
+        let HirType::Array(element, _) = array_type else {
+            return Err(RealCodegenError::UnsupportedOp(format!("{:?} on non-array values", op)));
+        };
+        let name = match op {
+            MirBinOp::Eq | MirBinOp::Ne => match element.as_ref() {
+                HirType::Float => "once_same_array_float",
+                HirType::Str => "once_same_array_text",
+                _ => "once_same_array_int",
+            },
+            _ => return Err(RealCodegenError::UnsupportedOp(format!("{:?} on array values", op))),
         };
         let func_ref = self.import(builder, name)?;
         let call = builder.ins().call(func_ref, &[lhs, rhs]);
@@ -569,6 +616,30 @@ impl RealCraneliftCodegen {
                 Ok(())
             }
             MirOp::Move { from, to } => {
+                if let MirLocation::Index { base, index } = to {
+                    let from_var = *var_map.get(from).ok_or_else(|| {
+                        RealCodegenError::UnsupportedOp(format!("Move from uninitialized variable: {:?}", from))
+                    })?;
+                    let value = builder.use_var(from_var);
+                    let base_var = *var_map.get(base.as_ref()).ok_or_else(|| {
+                        RealCodegenError::UnsupportedOp(format!("Store Index base var not found: {:?}", base))
+                    })?;
+                    let index_var = *var_map.get(index.as_ref()).ok_or_else(|| {
+                        RealCodegenError::UnsupportedOp(format!("Store Index index var not found: {:?}", index))
+                    })?;
+                    let base_ptr = builder.use_var(base_var);
+                    let index_val = builder.use_var(index_var);
+                    let three = builder.ins().iconst(types::I64, 3);
+                    let offset = builder.ins().ishl(index_val, three);
+                    let addr = builder.ins().iadd(base_ptr, offset);
+                    let flags = ir::MemFlags::trusted();
+                    let element_type = match value_type(from) {
+                        HirType::Float => types::F64,
+                        _ => types::I64,
+                    };
+                    builder.ins().store(flags, value, addr, ARRAY_HEADER_SIZE);
+                    return Ok(());
+                }
                 let val: Value;
                 if let MirLocation::Index { base, index } = from {
                     let base_var = *var_map.get(base.as_ref()).ok_or_else(|| {
@@ -819,8 +890,11 @@ impl RealCraneliftCodegen {
                 })?;
                 let lhs = builder.use_var(left_var);
                 let rhs = builder.use_var(right_var);
+                let left_type = value_type(left);
                 let is_text = [left, right].into_iter().any(|operand| *value_type(operand) == HirType::Str);
-                let result = if *value_type(left) == HirType::Float {
+                let result = if matches!(left_type, HirType::Array(..)) {
+                    self.array_binop(builder, op, left_type, lhs, rhs)?
+                } else if *left_type == HirType::Float {
                     Self::float_binop(builder, op, lhs, rhs)?
                 } else if is_text {
                     self.text_binop(builder, op, lhs, rhs)?

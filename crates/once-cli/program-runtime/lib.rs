@@ -69,10 +69,83 @@ pub unsafe extern "C" fn once_same_text(first: *const c_char, second: *const c_c
     (CStr::from_ptr(first) == CStr::from_ptr(second)).into()
 }
 
+/// Compare two texts byte by byte: -1, 0 or 1.
+#[no_mangle]
+pub unsafe extern "C" fn once_compare_text(first: *const c_char, second: *const c_char) -> i64 {
+    let first = CStr::from_ptr(first).to_bytes();
+    let second = CStr::from_ptr(second).to_bytes();
+    let common = first.len().min(second.len());
+    let mut index = 0;
+    while index < common {
+        if first[index] != second[index] {
+            return if first[index] < second[index] { -1 } else { 1 };
+        }
+        index += 1;
+    }
+    if first.len() < second.len() {
+        -1
+    } else if first.len() > second.len() {
+        1
+    } else {
+        0
+    }
+}
+
 /// An array starts with a header of two words, and the second is the length.
 #[no_mangle]
 pub unsafe extern "C" fn once_runtime_load_length(array: *const i64) -> i64 {
     *array.add(1)
+}
+
+unsafe fn same_array_length(first: *const i64, second: *const i64) -> Option<usize> {
+    let length = *first.add(1);
+    (length == *second.add(1)).then_some(length as usize)
+}
+
+/// Structural equality for arrays of integers, bools or pointers.
+#[no_mangle]
+pub unsafe extern "C" fn once_same_array_int(first: *const i64, second: *const i64) -> i64 {
+    let Some(length) = same_array_length(first, second) else { return 0 };
+    let mut index = 0;
+    while index < length {
+        if *first.add(2 + index) != *second.add(2 + index) {
+            return 0;
+        }
+        index += 1;
+    }
+    1
+}
+
+/// Structural equality for arrays of floats.
+#[no_mangle]
+pub unsafe extern "C" fn once_same_array_float(first: *const i64, second: *const i64) -> i64 {
+    let Some(length) = same_array_length(first, second) else { return 0 };
+    let mut index = 0;
+    while index < length {
+        let left = *(first.add(2 + index).cast::<f64>());
+        let right = *(second.add(2 + index).cast::<f64>());
+        if left != right {
+            return 0;
+        }
+        index += 1;
+    }
+    1
+}
+
+/// Structural equality for arrays of strings, comparing their characters.
+#[no_mangle]
+pub unsafe extern "C" fn once_same_array_text(first: *const i64, second: *const i64) -> i64 {
+    let Some(length) = same_array_length(first, second) else { return 0 };
+    let mut index = 0;
+    while index < length {
+        let left = CStr::from_ptr(*first.add(2 + index) as *const c_char);
+        let right = CStr::from_ptr(*second.add(2 + index) as *const c_char);
+        if left != right {
+            return 0;
+        }
+        index += 1;
+    }
+    1
 }
 
 /// Long enough for any Int or Float.
