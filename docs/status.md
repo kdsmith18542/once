@@ -36,7 +36,7 @@ Language and code generation:
 
 Checks:
 
-- The linearity check misses reuse in loops, through a second name, and after `close` or `consume`.
+- Linearity checking handles direct reuse, simple aliases, loops and use after `consume`/`close`/`drop`, but doesn't track linear values through aggregates or across function boundaries.
 - Effect inference follows calls through private functions, but only a few built-ins are modelled (`print`, `send` and `recv` are I/O; `spawn` and `await` are spawn).
 
 Tools:

@@ -403,6 +403,7 @@ impl Explainer {
                 usage_count: 0,
                 first_use: None,
                 last_use: None,
+                consumed: false,
             },
         ))
     }

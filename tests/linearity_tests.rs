@@ -135,6 +135,62 @@ fn test_linear_env_tracking() {
     assert!(matches!(result.unwrap_err(), LinearityError::LinearValueReused { .. }));
 }
 
+fn check_source(source: &str) -> Result<(), Vec<LinearityError>> {
+    let ast = once_parse::OnceParser::parse(once_lex::Lexer::new(source).collect()).expect("parse");
+    let hir = once_hir::HirBuilder::new().build(ast).expect("hir");
+    let mut checker = LinearityChecker::new();
+    checker.check(&hir)
+}
+
+#[test]
+fn linear_values_cannot_be_consumed_twice() {
+    let result = check_source("fn main(x: lin Int) -> Unit { consume(x) consume(x) }");
+    assert!(result.is_err(), "reuse after consume should fail");
+    assert!(result.unwrap_err().iter().any(|error| matches!(
+        error,
+        LinearityError::LinearValueReused { .. }
+    )));
+}
+
+#[test]
+fn linear_values_cannot_be_used_in_while_conditions_or_bodies() {
+    for source in [
+        "fn main(x: lin Int) -> Unit { while true { consume(x) } }",
+        "fn main(x: lin Int) -> Unit { while x > 0 { } }",
+    ] {
+        let result = check_source(source);
+        assert!(result.is_err(), "loop capture should fail:\n{source}");
+    }
+}
+
+#[test]
+fn aliases_of_linear_values_stay_linear() {
+    let consumed = check_source("fn main(x: lin Int) -> Unit { let y = x consume(y) }");
+    assert!(consumed.is_ok(), "{consumed:?}");
+
+    let reused = check_source("fn main(x: lin Int) -> Unit { let y = x consume(y) consume(x) }");
+    assert!(reused.is_err(), "using the source after moving it should fail");
+
+    for source in [
+        "fn main(x: lin Int) -> Unit { let y = x consume(y) consume(y) }",
+        "fn main(x: lin Int) -> Unit { let y = x consume(y) let z = y }",
+        "fn main(x: lin Int) -> Unit { let y = x consume(y) y }",
+    ] {
+        let result = check_source(source);
+        assert!(result.is_err(), "reuse through an alias should fail:\n{source}");
+    }
+}
+
+#[test]
+fn optional_branch_consumption_must_match() {
+    let result = check_source("fn main(x: lin Int) -> Unit { if true { consume(x) } }");
+    assert!(result.is_err(), "consuming on only one path should fail");
+    assert!(result.unwrap_err().iter().any(|error| matches!(
+        error,
+        LinearityError::BranchUsageMismatch { .. } | LinearityError::LinearValueNotConsumed { .. }
+    )));
+}
+
 /// Test non-linear variable can be used multiple times
 #[test]
 fn test_non_linear_multiple_use() {
