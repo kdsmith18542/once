@@ -19,7 +19,8 @@ fn indent(depth: usize) -> String {
 fn format_item(item: &Item, depth: usize, out: &mut String) {
     match item {
         Item::FnDecl(f) => {
-            out.push_str(&format!("{}fn {}", indent(depth), f.name));
+            let vis = if f.is_public { "export " } else { "" };
+            out.push_str(&format!("{}{}fn {}", indent(depth), vis, f.name));
             if !f.type_params.is_empty() {
                 out.push('<');
                 for (i, p) in f.type_params.iter().enumerate() {
@@ -116,7 +117,8 @@ fn format_item(item: &Item, depth: usize, out: &mut String) {
             out.push_str(&format!("{}}}", indent(depth)));
         }
         Item::GoalDecl(g) => {
-            out.push_str(&format!("{}goal {}", indent(depth), g.name));
+            let vis = if g.is_public { "export " } else { "" };
+            out.push_str(&format!("{}{}goal {}", indent(depth), vis, g.name));
             if !g.type_params.is_empty() {
                 out.push('<');
                 for (i, p) in g.type_params.iter().enumerate() {
@@ -250,12 +252,10 @@ fn format_block(block: &Block, depth: usize, inline: bool, out: &mut String) {
     for (i, stmt) in block.statements.iter().enumerate() {
         let mut text = String::new();
         format_stmt(stmt, depth + 1, &mut text);
-        // Without the semicolon, the array literal or minus would continue the statement before it
-        if i > 0
-            && matches!(block.statements[i - 1], Stmt::Expr(_))
-            && text.trim_start().starts_with(['[', '-'])
-        {
-            out.insert(out.len() - 1, ';');
+        // A following statement could otherwise continue this expression (for example
+        // `f()` followed by `[1]` or `-1`). Semicolons keep the statements separate.
+        if i + 1 < block.statements.len() && matches!(stmt, Stmt::Expr(_)) {
+            text.push(';');
         }
         out.push_str(&text);
         out.push('\n');
@@ -309,7 +309,45 @@ fn format_float(n: f64) -> String {
     if text.contains('.') { text } else { format!("{}.0", text) }
 }
 
+fn binary_precedence(op: &BinaryOp) -> u8 {
+    match op {
+        BinaryOp::Assign
+        | BinaryOp::AddAssign
+        | BinaryOp::SubAssign
+        | BinaryOp::MulAssign
+        | BinaryOp::DivAssign
+        | BinaryOp::RemAssign => 1,
+        BinaryOp::Or => 2,
+        BinaryOp::And => 3,
+        BinaryOp::Eq | BinaryOp::Ne => 4,
+        BinaryOp::Lt | BinaryOp::Le | BinaryOp::Gt | BinaryOp::Ge => 5,
+        BinaryOp::Add | BinaryOp::Sub => 6,
+        BinaryOp::Mul | BinaryOp::Div | BinaryOp::Rem => 7,
+    }
+}
+
+fn expr_precedence(expr: &Expr) -> u8 {
+    match expr {
+        Expr::Binary { op, .. } => binary_precedence(op),
+        Expr::Unary { .. } | Expr::Try(..) => 8,
+        Expr::Call { .. } | Expr::Index { .. } | Expr::FieldAccess { .. } => 9,
+        _ => 10,
+    }
+}
+
+/// Format an expression, adding parentheses when its precedence is lower than `min_precedence`.
+fn format_expr_at(expr: &Expr, depth: usize, min_precedence: u8, out: &mut String) {
+    let parens = expr_precedence(expr) < min_precedence;
+    if parens { out.push('('); }
+    format_expr_prec(expr, depth, out);
+    if parens { out.push(')'); }
+}
+
 fn format_expr(expr: &Expr, depth: usize, _inline: bool, out: &mut String) {
+    format_expr_prec(expr, depth, out);
+}
+
+fn format_expr_prec(expr: &Expr, depth: usize, out: &mut String) {
     match expr {
         Expr::Literal(l, _) => match l {
             Literal::Int(n) => out.push_str(&n.to_string()),
@@ -323,12 +361,24 @@ fn format_expr(expr: &Expr, depth: usize, _inline: bool, out: &mut String) {
             out.push_str(&format!("{}(", function));
             for (i, a) in args.iter().enumerate() {
                 if i > 0 { out.push_str(", "); }
-                format_expr(a, depth, true, out);
+                format_expr_at(a, depth, 0, out);
             }
             out.push(')');
         }
         Expr::Binary { left, op, right, .. } => {
-            format_expr(left, depth, true, out);
+            let precedence = binary_precedence(op);
+            let right_assoc = matches!(
+                op,
+                BinaryOp::Assign
+                    | BinaryOp::AddAssign
+                    | BinaryOp::SubAssign
+                    | BinaryOp::MulAssign
+                    | BinaryOp::DivAssign
+                    | BinaryOp::RemAssign
+            );
+            let left_min = if right_assoc { precedence + 1 } else { precedence };
+            let right_min = if right_assoc { precedence } else { precedence + 1 };
+            format_expr_at(left, depth, left_min, out);
             out.push(' ');
             out.push_str(match op {
                 BinaryOp::Add => "+",
@@ -352,58 +402,72 @@ fn format_expr(expr: &Expr, depth: usize, _inline: bool, out: &mut String) {
                 BinaryOp::RemAssign => "%=",
             });
             out.push(' ');
-            format_expr(right, depth, true, out);
+            format_expr_at(right, depth, right_min, out);
         }
         Expr::Unary { op: UnaryOp::Neg, operand, .. } => {
             out.push('-');
-            let parens = matches!(operand.as_ref(), Expr::Binary { .. });
-            if parens { out.push('('); }
-            format_expr(operand, depth, true, out);
-            if parens { out.push(')'); }
+            if matches!(operand.as_ref(), Expr::Unary { .. }) {
+                out.push('(');
+                format_expr_prec(operand, depth, out);
+                out.push(')');
+            } else {
+                format_expr_at(operand, depth, 8, out);
+            }
         }
         Expr::Block(b, _) => format_block(b, depth, false, out),
         Expr::If { condition, then_branch, else_branch, .. } => {
             out.push_str("if ");
-            format_expr(condition, depth, true, out);
+            format_condition(condition, depth, out);
             out.push(' ');
             format_block(then_branch, depth, false, out);
             if let Some(else_expr) = else_branch {
                 out.push_str(" else ");
                 match else_expr.as_ref() {
-                    Expr::If { .. } => {
-                        format_expr(else_expr, depth, true, out);
-                    }
+                    Expr::If { .. } => format_expr_prec(else_expr, depth, out),
                     Expr::Block(b, _) => format_block(b, depth, false, out),
-                    _ => format_expr(else_expr, depth + 1, true, out),
+                    _ => format_expr_at(else_expr, depth, 0, out),
                 }
             }
         }
         Expr::Match { expr, arms, .. } => {
             out.push_str("match ");
-            format_expr(expr, depth, true, out);
+            let parens = !matches!(
+                expr.as_ref(),
+                Expr::Literal(..)
+                    | Expr::Ident(..)
+                    | Expr::Array { .. }
+                    | Expr::Block(..)
+                    | Expr::If { .. }
+                    | Expr::Match { .. }
+                    | Expr::For { .. }
+                    | Expr::While { .. }
+            ) && !matches!(expr.as_ref(), Expr::Call { function, .. } if function == "spawn");
+            if parens { out.push('('); }
+            format_expr_prec(expr, depth, out);
+            if parens { out.push(')'); }
             out.push_str(" {\n");
             for arm in arms {
                 out.push_str(&indent(depth + 1));
                 format_pattern(&arm.pattern, out);
                 if let Some(ref guard) = arm.guard {
                     out.push_str(" if ");
-                    format_expr(guard, depth + 1, true, out);
+                    format_expr_at(guard, depth + 1, 0, out);
                 }
                 out.push_str(" => ");
-                format_expr(&arm.body, depth + 1, true, out);
+                format_expr_at(&arm.body, depth + 1, 0, out);
                 out.push_str(",\n");
             }
             out.push_str(&format!("{}}}", indent(depth)));
         }
         Expr::For { item, collection, body, .. } => {
             out.push_str(&format!("for {} in ", item));
-            format_expr(collection, depth, true, out);
+            format_condition(collection, depth, out);
             out.push(' ');
             format_block(body, depth, false, out);
         }
         Expr::While { condition, body, .. } => {
             out.push_str("while ");
-            format_expr(condition, depth, true, out);
+            format_condition(condition, depth, out);
             out.push(' ');
             format_block(body, depth, false, out);
         }
@@ -411,19 +475,31 @@ fn format_expr(expr: &Expr, depth: usize, _inline: bool, out: &mut String) {
             out.push('[');
             for (i, element) in elements.iter().enumerate() {
                 if i > 0 { out.push_str(", "); }
-                format_expr(element, depth, true, out);
+                format_expr_at(element, depth, 0, out);
             }
             out.push(']');
         }
         Expr::Index { base, index, .. } => {
-            format_expr(base, depth, true, out);
+            let parens = !matches!(
+                base.as_ref(),
+                Expr::Literal(..)
+                    | Expr::Ident(..)
+                    | Expr::Call { .. }
+                    | Expr::Index { .. }
+                    | Expr::FieldAccess { .. }
+                    | Expr::Array { .. }
+                    | Expr::Struct { .. }
+            );
+            if parens { out.push('('); }
+            format_expr_prec(base, depth, out);
+            if parens { out.push(')'); }
             out.push('[');
-            format_expr(index, depth, true, out);
+            format_expr_at(index, depth, 0, out);
             out.push(']');
         }
         Expr::Try(inner, _) => {
             out.push_str("try ");
-            format_expr(inner, depth, true, out);
+            format_expr_at(inner, depth, 8, out);
         }
         Expr::Struct { name, fields, .. } => {
             out.push_str(name);
@@ -431,16 +507,47 @@ fn format_expr(expr: &Expr, depth: usize, _inline: bool, out: &mut String) {
             for (i, (n, e)) in fields.iter().enumerate() {
                 if i > 0 { out.push_str(", "); }
                 out.push_str(&format!("{}: ", n));
-                format_expr(e, depth, true, out);
+                format_expr_at(e, depth, 0, out);
             }
             out.push_str(" }");
         }
         Expr::FieldAccess { base, field, .. } => {
-            format_expr(base, depth, true, out);
+            let parens = !matches!(
+                base.as_ref(),
+                Expr::Literal(..)
+                    | Expr::Ident(..)
+                    | Expr::Call { .. }
+                    | Expr::Index { .. }
+                    | Expr::FieldAccess { .. }
+                    | Expr::Array { .. }
+                    | Expr::Struct { .. }
+            );
+            if parens { out.push('('); }
+            format_expr_prec(base, depth, out);
+            if parens { out.push(')'); }
             out.push('.');
             out.push_str(field);
         }
     }
+}
+
+/// Whether an expression ending in an uppercase identifier would absorb a following `{`
+/// as a struct literal (so it needs parentheses before a block).
+fn ends_with_uppercase_ident(expr: &Expr) -> bool {
+    match expr {
+        Expr::Ident(name, _) => name.chars().next().is_some_and(|c| c.is_uppercase()),
+        Expr::Unary { operand, .. } => ends_with_uppercase_ident(operand),
+        Expr::Try(inner, _) => ends_with_uppercase_ident(inner),
+        Expr::Binary { right, .. } => ends_with_uppercase_ident(right),
+        _ => false,
+    }
+}
+
+fn format_condition(expr: &Expr, depth: usize, out: &mut String) {
+    let parens = ends_with_uppercase_ident(expr);
+    if parens { out.push('('); }
+    format_expr_prec(expr, depth, out);
+    if parens { out.push(')'); }
 }
 
 fn format_pattern(pat: &Pattern, out: &mut String) {
@@ -463,5 +570,72 @@ fn format_pattern(pat: &Pattern, out: &mut String) {
             }
             out.push(')');
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use once_lex::Lexer;
+
+    fn parse(source: &str) -> Program {
+        OnceParser::parse(Lexer::new(source).collect()).unwrap()
+    }
+
+    fn format(source: &str) -> String {
+        format_program(&parse(source))
+    }
+
+    #[track_caller]
+    fn assert_roundtrip(source: &str) -> String {
+        let formatted = format(source);
+        assert_eq!(format(&formatted), formatted, "formatting changed again:\n{formatted}");
+        formatted
+    }
+
+    #[test]
+    fn formatting_keeps_precedence_with_parentheses() {
+        let formatted = assert_roundtrip(
+            "fn f(a: Int, b: Int, c: Int) -> Int { return (1 + 2) * 3 + 1 - (2 - 3) + (a || b) && c || a - (b + c) - (a - b) }",
+        );
+        for expected in [
+            "(1 + 2) * 3",
+            "1 - (2 - 3)",
+            "(a || b) && c",
+            "a - (b + c)",
+            "a - b",
+        ] {
+            assert!(formatted.contains(expected), "missing `{expected}` in\n{formatted}");
+        }
+    }
+
+    #[test]
+    fn formatting_keeps_unary_and_postfix_grouping() {
+        let formatted = assert_roundtrip(
+            "fn f(a: Int, b: Int) -> Int { let x = -(a + b) let y = -(-a) return (a + b)[0] + (-a)[1] + (f(a)) }",
+        );
+        for expected in ["-(a + b)", "-(-a)", "(a + b)[0]", "(-a)[1]"] {
+            assert!(formatted.contains(expected), "missing `{expected}` in\n{formatted}");
+        }
+    }
+
+    #[test]
+    fn formatting_keeps_conditions_and_match_scrutinees_parseable() {
+        let formatted = assert_roundtrip(
+            "fn f(Foo: Int, a: Int, b: Int) -> Int { if (Foo) { 1 } else { 2 } while (Foo) { break } for x in (Foo) { } match (a + b) { 0 => 1, _ => 2 } }",
+        );
+        for expected in ["if (Foo)", "while (Foo)", "for x in (Foo)", "match (a + b)"] {
+            assert!(formatted.contains(expected), "missing `{expected}` in\n{formatted}");
+        }
+    }
+
+    #[test]
+    fn formatting_keeps_visibility_and_statement_boundaries() {
+        let formatted = assert_roundtrip(
+            "export fn first(x: Int) -> Int { if x > 0 { return x } return 0 } fn second() -> Int { first(1); (2 + 3) }",
+        );
+        assert!(formatted.contains("export fn first"), "{formatted}");
+        assert!(formatted.contains("first(1);\n    (2 + 3)") || formatted.contains("first(1);\n    2 + 3"), "{formatted}");
+        assert_eq!(format(&format(&formatted)), formatted);
     }
 }

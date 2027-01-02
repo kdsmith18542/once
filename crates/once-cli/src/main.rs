@@ -160,6 +160,9 @@ enum Commands {
     Fmt {
         /// Input file
         input: PathBuf,
+        /// Check whether the file is formatted without changing it
+        #[arg(long)]
+        check: bool,
     },
     /// Lint source file
     Lint {
@@ -286,8 +289,8 @@ fn main() -> anyhow::Result<()> {
         Commands::Fix { mode, input } => {
             fix_file(&mode, &input)?;
         }
-        Commands::Fmt { input } => {
-            format_file(&input)?;
+        Commands::Fmt { input, check } => {
+            format_file(&input, check)?;
         }
         Commands::Lint { input } => {
             lint_file(&input)?;
@@ -1343,7 +1346,7 @@ fn run_doctests(input: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn format_file(input: &PathBuf) -> anyhow::Result<()> {
+fn format_file(input: &PathBuf, check: bool) -> anyhow::Result<()> {
     use once_parse::format;
     
     let source = fs::read_to_string(input)?;
@@ -1353,6 +1356,9 @@ fn format_file(input: &PathBuf) -> anyhow::Result<()> {
     let formatted = format::format_program(&ast);
     
     if formatted != source {
+        if check {
+            anyhow::bail!("{} is not formatted", input.display());
+        }
         fs::write(input, &formatted)?;
         println!("Formatted: {}", input.display());
     } else {

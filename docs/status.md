@@ -41,7 +41,7 @@ Checks:
 
 Tools:
 
-- `once fmt` and `once fix` overwrite the file. `fmt` removes comments and can change the meaning of an expression by dropping parentheses. Don't use them on files you want to keep.
+- `once fmt` and `once fix` overwrite the file. `fmt` removes comments; it preserves expression grouping, visibility and statement boundaries. Don't use them on files whose comments you want to keep.
 - A program is one file. `once build-project` makes a separate program from each `.onc` file.
 - Goal examples execute literal inputs and outputs only, and `--solver stub` produces placeholder bodies that still have to pass the verification gate.
 - Actors, WebAssembly output, the capability-aware linker and the optimizer are separate crates that `once` doesn't use.
