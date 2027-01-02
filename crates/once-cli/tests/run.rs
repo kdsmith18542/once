@@ -591,6 +591,17 @@ fn arrays_compare_structurally() {
     assert_runs(&output, "true false\nfalse true\ntrue false\ntrue true\n", 0);
 }
 
+#[test]
+fn arrays_can_be_shown() {
+    let output = run(r#"fn main() -> Unit {
+        print(show([1, 2, 3]))
+        print(show([1.5, 2.0]))
+        print(show([true, false]))
+        print(show(["a", "b"]))
+    }"#);
+    assert_runs(&output, "[1, 2, 3]\n[1.5, 2.0]\n[true, false]\n[a, b]\n", 0);
+}
+
 // Verified goals
 
 const GOAL_FACTORIAL: &str = r#"goal factorial(n: Int) -> Int {

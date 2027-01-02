@@ -1710,7 +1710,14 @@ impl TypeChecker {
                 // For now, if it's still a variable, we just ignore it (assuming it will be generalized)
                 // In a real compiler, we would check if any implementation exists.
                 let is_builtin = trait_name == "Show"
-                    && matches!(ty, Type::Int | Type::Float | Type::Bool | Type::Str);
+                    && match &ty {
+                        Type::Int | Type::Float | Type::Bool | Type::Str => true,
+                        Type::Array { element_type, .. } => matches!(
+                            element_type.as_ref(),
+                            Type::Int | Type::Float | Type::Bool | Type::Str
+                        ),
+                        _ => false,
+                    };
                 if !is_builtin && !matches!(ty, Type::Var(_)) {
                     if self.resolve_trait(&trait_name, &ty).is_none() {
                         self.errors.push(TypeError::TraitBoundNotSatisfied {
