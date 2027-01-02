@@ -477,6 +477,23 @@ fn fmt_preserves_program_meaning() {
     assert_eq!(fs::read_to_string(dir.0.join("rough.onc")).unwrap(), rough_before);
 }
 
+#[test]
+fn effects_command_reports_transitive_effects() {
+    let dir = TempDir::new();
+    fs::write(
+        dir.0.join("main.onc"),
+        "fn leaf() -> Unit { print(\"x\") }\nfn middle() -> Unit { leaf() }\nfn main() -> Unit { middle() }\n",
+    )
+    .unwrap();
+    let output = once(&dir.0, &["explain", "effects", "main.onc"]);
+    assert_eq!(output.status.code(), Some(0), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    for name in ["leaf", "middle", "main"] {
+        assert!(stdout.contains(name), "{name} missing from\n{stdout}");
+    }
+    assert!(stdout.contains("Io"), "{stdout}");
+}
+
 // Verified goals
 
 const GOAL_FACTORIAL: &str = r#"goal factorial(n: Int) -> Int {

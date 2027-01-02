@@ -551,6 +551,10 @@ impl OnceParser {
                                     effect_list.push(name.clone());
                                     tokens.next();
                                 }
+                                Some(TokenWithSpan { token: Token::Spawn, .. }) => {
+                                    effect_list.push("spawn".to_string());
+                                    tokens.next();
+                                }
                                 Some(TokenWithSpan { token: Token::RBracket, .. }) => {
                                     tokens.next();
                                     break;
@@ -562,11 +566,19 @@ impl OnceParser {
                             }
                         }
                         Some(EffectRow { effects: effect_list })
-                    } else if let Some(TokenWithSpan { token: Token::Ident(name), .. }) = tokens.peek() {
-                        // !effect (single effect)
-                        let effect_name = name.clone();
-                        tokens.next();
-                        Some(EffectRow { effects: vec![effect_name] })
+                    } else if let Some(TokenWithSpan { token, .. }) = tokens.peek() {
+                        let effect_name = match token {
+                            Token::Ident(name) => Some(name.clone()),
+                            Token::Spawn => Some("spawn".to_string()),
+                            _ => None,
+                        };
+                        match effect_name {
+                            Some(effect_name) => {
+                                tokens.next();
+                                Some(EffectRow { effects: vec![effect_name] })
+                            }
+                            None => None,
+                        }
                     } else {
                         None
                     }
@@ -691,6 +703,7 @@ impl OnceParser {
                 let effect_name = match tokens.next() {
                     Some(t) => match t.token {
                         Token::Ident(name) => name,
+                        Token::Spawn => "spawn".to_string(),
                         _ => return Err("Expected effect name after !".to_string()),
                     },
                     None => return Err("Expected effect name after !".to_string()),

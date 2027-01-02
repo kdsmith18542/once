@@ -37,7 +37,7 @@ Language and code generation:
 Checks:
 
 - The linearity check misses reuse in loops, through a second name, and after `close` or `consume`.
-- Effects of called functions aren't counted, and `print` doesn't count as I/O.
+- Effect inference follows calls through private functions, but only a few built-ins are modelled (`print`, `send` and `recv` are I/O; `spawn` and `await` are spawn).
 
 Tools:
 

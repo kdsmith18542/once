@@ -593,17 +593,20 @@ fn explain_file(topic: &ExplainTopic, input: &PathBuf) -> anyhow::Result<()> {
 
             println!("Effect Analysis Results:");
             println!("=======================\n");
-            let bindings = &effect_checker.env.bindings;
-            if bindings.is_empty() {
-                println!("No effect bindings found. All functions are pure.");
-            }
-            for (name, effect_row) in bindings {
-                let effect_str = format!("{:?}", effect_row);
-                if effect_str != "Empty" {
+            let mut printed = false;
+            for (name, effect_row) in &effect_checker.function_effects {
+                if !matches!(effect_row, EffectRow::Empty) {
                     println!("  {}  →  {:?}", name, effect_row);
+                    printed = true;
                 }
             }
-            if bindings.values().all(|r| matches!(r, EffectRow::Empty)) {
+            for (name, effect_row) in &effect_checker.env.bindings {
+                if !matches!(effect_row, EffectRow::Empty) {
+                    println!("  {}  →  {:?}", name, effect_row);
+                    printed = true;
+                }
+            }
+            if !printed {
                 println!("All functions are pure (no effects).");
             }
         }
@@ -720,9 +723,12 @@ fn analyze_file(file: &str, output: Option<&str>) -> Result<(), anyhow::Error> {
             let mut effect_checker = EffectChecker::new();
             match effect_checker.check(hir) {
                 Ok(()) => {
-                    let effects: serde_json::Map<String, serde_json::Value> = effect_checker.env.bindings.iter()
+                    let mut effects: serde_json::Map<String, serde_json::Value> = effect_checker.env.bindings.iter()
                         .map(|(k, v)| (k.clone(), serde_json::Value::String(format!("{}", v))))
                         .collect();
+                    for (name, row) in &effect_checker.function_effects {
+                        effects.insert(name.clone(), serde_json::Value::String(format!("{}", row)));
+                    }
                     analysis.insert("effects".to_string(), serde_json::Value::Object(effects));
                 }
                 Err(errors) => {
