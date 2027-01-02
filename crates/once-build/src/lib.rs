@@ -342,6 +342,8 @@ pub mod ai {
 
     impl AiSolver for StubAiSolver {
         fn synthesize(&self, goal_name: &str, _params: &[String], return_type: &str, _constraints: &[String]) -> Result<String, BuildError> {
+            // A stub must never masquerade as synthesis.
+            eprintln!("once: WARNING: StubAiSolver used for goal '{}' — output is a placeholder and must not be trusted", goal_name);
             let body = match return_type {
                 "Int" => "0",
                 "Bool" => "false",
@@ -392,14 +394,9 @@ pub mod ai {
             });
             let prompt = serde_json::to_string_pretty(&payload)?;
 
-            // Attempt HTTP call; fall back to stub if endpoint unavailable
-            match self.call_api(&prompt) {
-                Ok(code) => Ok(code),
-                Err(_) => {
-                    // Fall back to stub behavior
-                    StubAiSolver.synthesize(goal_name, params, return_type, constraints)
-                }
-            }
+            // An unreachable or failed LLM endpoint is an error, never a
+            // silent placeholder. Callers may opt into StubAiSolver instead.
+            self.call_api(&prompt)
         }
     }
 
@@ -498,16 +495,16 @@ pub mod ai {
             }
         }
 
-        /// Compute a simple content hash for deterministic caching
+        /// Compute a stable content hash for deterministic caching.
+        /// (Previously `DefaultHasher`, whose random keys made hashes —
+        /// and therefore the file cache — differ on every process run.)
         fn compute_content_hash(name: &str, params: &[String], return_type: &str, constraints: &[String]) -> u64 {
-            use std::collections::hash_map::DefaultHasher;
-            use std::hash::{Hash, Hasher};
-            let mut hasher = DefaultHasher::new();
-            name.hash(&mut hasher);
-            for p in params { p.hash(&mut hasher); }
-            return_type.hash(&mut hasher);
-            for c in constraints { c.hash(&mut hasher); }
-            hasher.finish()
+            let mut hasher = StableHasher::new();
+            hasher.write(name.as_bytes());
+            for p in params { hasher.write(p.as_bytes()); }
+            hasher.write(return_type.as_bytes());
+            for c in constraints { hasher.write(c.as_bytes()); }
+            u64::from_str_radix(&hasher.finish_hex(), 16).unwrap_or(0)
         }
 
         /// Synthesize a goal and cache the result (memory + file).
@@ -519,7 +516,8 @@ pub mod ai {
             constraints: &[String],
         ) -> Result<String, BuildError> {
             let hash = Self::compute_content_hash(name, params, return_type, constraints);
-            let cache_key = format!("{}:{}", name, hash);
+            // Filesystem-safe key (the old `name:hash` form is illegal on Windows).
+            let cache_key = format!("{}-{:016x}", name, hash);
 
             // Check memory cache first
             if let Some(cached) = self.synthesized_goals.get(&cache_key) {
@@ -580,9 +578,24 @@ pub mod ai {
                 .map_err(|errors| BuildError::BuildError(format!(
                     "Goal '{}' verification type error: {:?}", goal_name, errors
                 )))?;
-            
-            // Type checking performed above ensures structural correctness;
-            // Example-based verification: evaluate function with example inputs.
+
+            // Effect + linearity checks: generated code must live within
+            // the declared contract, not merely type-check.
+            let mut effect_checker = once_ty::effects::EffectChecker::new();
+            effect_checker.check(&hir)
+                .map_err(|errors| BuildError::BuildError(format!(
+                    "Goal '{}' verification effect error: {:?}", goal_name, errors
+                )))?;
+            let mut linearity_checker = once_linear::LinearityChecker::new();
+            linearity_checker.check(&hir)
+                .map_err(|errors| BuildError::BuildError(format!(
+                    "Goal '{}' verification linearity error: {:?}", goal_name, errors
+                )))?;
+
+            // Example checks below are structural (parse + HIR + typecheck
+            // of a constructed call). Executing the examples against MIR
+            // is done by the CLI (`once goal eject`), which owns the
+            // MIR evaluator; this library-level check does not claim it.
             if examples.is_empty() {
                 return Ok(true); // No examples to verify against
             }
@@ -677,8 +690,11 @@ pub mod ai {
                 }
             }
 
-            // Fall back to StubAiSolver
-            StubAiSolver.synthesize(goal_name, params, return_type, &[])
+            // Never silently substitute a placeholder body.
+            Err(BuildError::BuildError(format!(
+                "Goal '{}' synthesis failed after 3 attempts: {}",
+                goal_name, last_error
+            )))
         }
 
         /// Check if a goal needs regeneration (content hash changed)

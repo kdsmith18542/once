@@ -187,13 +187,34 @@ enum Commands {
 /// Goal management actions
 #[derive(Subcommand)]
 enum GoalAction {
-    /// Eject a goal declaration into a concrete function implementation
+    /// Verify a candidate implementation against a goal's contract
+    /// (signature, effects, type/linearity/region checks, MIR verification
+    /// and execution of every `examples:` entry) and only then eject it
+    /// into the source file in place of the goal declaration.
     Eject {
         /// The goal name to eject
         name: String,
-        /// Input file
+        /// Input file containing the goal declaration
         #[arg(short, long)]
         file: String,
+        /// Candidate implementation file (e.g. produced by an external
+        /// LLM/agent). Mutually exclusive with --solver synthesis.
+        #[arg(long)]
+        candidate: Option<PathBuf>,
+        /// Synthesis solver when no --candidate is given: `stub`
+        /// (explicit placeholder, loud warning) or `http`
+        /// (OpenAI-compatible endpoint from --endpoint / $ONCE_LLM_ENDPOINT)
+        #[arg(long, default_value = "stub")]
+        solver: String,
+        /// LLM endpoint for --solver http (default: $ONCE_LLM_ENDPOINT)
+        #[arg(long)]
+        endpoint: Option<String>,
+        /// Model name for --solver http (default: $ONCE_LLM_MODEL or "default")
+        #[arg(long)]
+        model: Option<String>,
+        /// Env var holding the LLM API key for --solver http
+        #[arg(long, default_value = "ONCE_LLM_API_KEY")]
+        api_key_env: String,
     },
 }
 
@@ -275,37 +296,8 @@ fn main() -> anyhow::Result<()> {
             analyze_file(&file, output.as_deref())?;
         }
         Commands::Goal { action } => match action {
-            GoalAction::Eject { name, file } => {
-                let source = std::fs::read_to_string(&file)
-                    .context("Failed to read source file")?;
-
-                let lexer = Lexer::new(&source);
-                let tokens: Vec<_> = lexer.collect();
-                let ast = OnceParser::parse(tokens)
-                    .map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
-
-                let builder = HirBuilder::new();
-                let hir = builder.build(ast)
-                    .map_err(|e| anyhow::anyhow!("HIR error: {:?}", e))?;
-
-                let goal_fn = hir.items.iter().find_map(|item| {
-                    if let once_hir::HirItem::FnDecl(f) = item {
-                        if f.name == name { Some(f) } else { None }
-                    } else { None }
-                });
-
-                match goal_fn {
-                    Some(_) => {
-                        let output = source.replace(&format!("goal fn {}", name), &format!("fn {}", name));
-                        let out_path = format!("{}.ejected.onc", file.trim_end_matches(".onc"));
-                        std::fs::write(&out_path, &output)
-                            .context("Failed to write ejected output")?;
-                        println!("Goal '{}' ejected to {}", name, out_path);
-                    }
-                    None => {
-                        anyhow::bail!("Goal '{}' not found in {}", name, file);
-                    }
-                }
+            GoalAction::Eject { name, file, candidate, solver, endpoint, model, api_key_env } => {
+                goal_eject(&name, &file, candidate.as_deref(), &solver, endpoint.as_deref(), model.as_deref(), &api_key_env)?;
             }
         },
     }
@@ -789,6 +781,216 @@ fn analyze_file(file: &str, output: Option<&str>) -> Result<(), anyhow::Error> {
         None => println!("{}", output_str),
     }
 
+    Ok(())
+}
+
+/// Verify a candidate implementation against a goal contract and eject it.
+///
+/// Gate order (any failure aborts before anything is written):
+/// parse → signature/effects match → type check → effect check →
+/// linearity check → region inference → MIR generation + verification →
+/// execute every `examples:` entry through the MIR evaluator.
+fn verify_goal_candidate(
+    goal: &once_parse::GoalDecl,
+    candidate_source: &str,
+) -> anyhow::Result<usize> {
+    let tokens: Vec<_> = Lexer::new(candidate_source).collect();
+    let ast = OnceParser::parse(tokens)
+        .map_err(|e| anyhow::anyhow!("candidate parse error: {}", e))?;
+
+    // Signature + effects must match the goal contract exactly.
+    let cand_fn = ast.items.iter().find_map(|item| match item {
+        once_parse::Item::FnDecl(f) if f.name == goal.name => Some(f),
+        _ => None,
+    }).ok_or_else(|| anyhow::anyhow!(
+        "candidate does not define `fn {}`", goal.name))?;
+
+    if cand_fn.params.len() != goal.params.len() {
+        anyhow::bail!("candidate {} has {} params, goal declares {}",
+            goal.name, cand_fn.params.len(), goal.params.len());
+    }
+    for (cp, gp) in cand_fn.params.iter().zip(goal.params.iter()) {
+        if cp.name != gp.name {
+            anyhow::bail!("param name mismatch: candidate '{}' vs goal '{}'", cp.name, gp.name);
+        }
+        let ct = cp.type_annotation.as_ref().map(|t| t.to_string());
+        let gt = gp.type_annotation.as_ref().map(|t| t.to_string());
+        if ct != gt {
+            anyhow::bail!("param '{}' type mismatch: candidate {:?} vs goal {:?}", cp.name, ct, gt);
+        }
+    }
+    let cand_ret = cand_fn.return_type.as_ref().map(|t| t.to_string());
+    let goal_ret = goal.return_type.as_ref().map(|t| t.to_string());
+    if cand_ret != goal_ret {
+        anyhow::bail!("return type mismatch: candidate {:?} vs goal {:?}", cand_ret, goal_ret);
+    }
+    if let Some(goal_effects) = &goal.effects {
+        let want: std::collections::BTreeSet<&str> = goal_effects.effects.iter().map(|s| s.as_str()).collect();
+        let got: std::collections::BTreeSet<&str> = cand_fn.effects.as_ref()
+            .map(|e| e.effects.iter().map(|s| s.as_str()).collect())
+            .unwrap_or_default();
+        if want != got {
+            anyhow::bail!("effect mismatch: candidate {:?} vs goal {:?}", got, want);
+        }
+    }
+
+    // Full compiler pipeline on the candidate.
+    let hir = HirBuilder::new().build(ast.clone())
+        .map_err(|e| anyhow::anyhow!("candidate HIR error: {:?}", e))?;
+
+    let mut type_checker = TypeChecker::new();
+    if let Err(errors) = type_checker.check(&hir) {
+        for err in &errors {
+            eprintln!("{}", err.diagnostic_with_source(candidate_source));
+        }
+        anyhow::bail!("candidate failed type checking ({} error(s))", errors.len());
+    }
+    let mut effect_checker = EffectChecker::new();
+    effect_checker.check(&hir)
+        .map_err(|e| anyhow::anyhow!("candidate failed effect checking: {:?}", e))?;
+    let mut linearity_checker = LinearityChecker::new();
+    linearity_checker.check(&hir)
+        .map_err(|e| anyhow::anyhow!("candidate failed linearity checking: {:?}", e))?;
+    let mut region_checker = RegionChecker::new();
+    let region_dag = region_checker.check(&hir)
+        .map_err(|e| anyhow::anyhow!("candidate failed region inference: {:?}", e))?;
+    let mut mir_generator = MirGenerator::new();
+    let mir = mir_generator.generate(&hir, region_dag)
+        .map_err(|e| anyhow::anyhow!("candidate MIR generation failed: {:?}", e))?;
+    let verifier = once_mir::MirVerifier::new();
+    if let Err(errors) = verifier.verify_program(&mir) {
+        // Hard errors (used-before-assigned, undefined labels, unreachable
+        // code, region safety) fail the gate; lint-class findings
+        // (unused assignment/label) are reported as warnings.
+        let (hard, soft): (Vec<_>, Vec<_>) = errors.iter().partition(|e| !matches!(e,
+            once_mir::verify::MirVerifyError::UnusedAssignment { .. }
+            | once_mir::verify::MirVerifyError::UnusedLabel { .. }));
+        for w in &soft {
+            eprintln!("once: MIR verifier warning: {}", w);
+        }
+        if !hard.is_empty() {
+            anyhow::bail!("candidate failed MIR verification: {:?}", hard);
+        }
+    }
+
+    // Execute the goal's examples — the executable part of the contract.
+    if goal.examples.is_empty() {
+        eprintln!("once: warning: goal '{}' declares no examples; contract is static-only", goal.name);
+        return Ok(0);
+    }
+    let evaluator = mir_eval::MirEvaluator::new(mir);
+    for (i, ex) in goal.examples.iter().enumerate() {
+        let mut args = Vec::new();
+        for input in &ex.inputs {
+            args.push(literal_to_mir(input).ok_or_else(|| anyhow::anyhow!(
+                "goal '{}' example {} input is not a literal (only literals can be executed)", goal.name, i))?);
+        }
+        let expected = literal_to_mir(&ex.output).ok_or_else(|| anyhow::anyhow!(
+            "goal '{}' example {} output is not a literal", goal.name, i))?;
+        let got = evaluator.eval_function(&goal.name, &args)
+            .map_err(|e| anyhow::anyhow!("goal '{}' example {} execution failed: {}", goal.name, i, e))?;
+        if got != expected {
+            anyhow::bail!("goal '{}' example {} failed: {}({:?}) = {:?}, expected {:?}",
+                goal.name, i, goal.name, args, got, expected);
+        }
+    }
+    Ok(goal.examples.len())
+}
+
+fn literal_to_mir(expr: &once_parse::Expr) -> Option<once_mir::MirValue> {
+    match expr {
+        once_parse::Expr::Literal(lit, _) => Some(match lit {
+            once_parse::Literal::Int(i) => once_mir::MirValue::Int(*i),
+            once_parse::Literal::Float(f) => once_mir::MirValue::Float(*f),
+            once_parse::Literal::Bool(b) => once_mir::MirValue::Bool(*b),
+            once_parse::Literal::String(s) => once_mir::MirValue::String(s.clone()),
+            once_parse::Literal::Unit => once_mir::MirValue::Unit,
+        }),
+        _ => None,
+    }
+}
+
+/// `once goal eject`: obtain a candidate (file or solver), verify it
+/// against the goal contract, and only then splice it into a
+/// `<file>.ejected.onc` in place of the goal declaration.
+fn goal_eject(
+    name: &str,
+    file: &str,
+    candidate: Option<&Path>,
+    solver_name: &str,
+    endpoint: Option<&str>,
+    model: Option<&str>,
+    api_key_env: &str,
+) -> anyhow::Result<()> {
+    use once_build::ai::{AiSolver, GoalSynthesizer, HttpAiSolver, StubAiSolver};
+
+    let source = std::fs::read_to_string(file)
+        .context("Failed to read source file")?;
+    let tokens: Vec<_> = Lexer::new(&source).collect();
+    let ast = OnceParser::parse(tokens)
+        .map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
+    let goal = ast.items.iter().find_map(|item| match item {
+        once_parse::Item::GoalDecl(g) if g.name == name => Some(g.clone()),
+        _ => None,
+    }).ok_or_else(|| anyhow::anyhow!("Goal '{}' not found in {}", name, file))?;
+
+    let candidate_source = if let Some(cand_path) = candidate {
+        std::fs::read_to_string(cand_path)
+            .context("Failed to read candidate file")?
+    } else {
+        let params: Vec<String> = goal.params.iter().map(|p| match &p.type_annotation {
+            Some(t) => format!("{}: {}", p.name, t),
+            None => p.name.clone(),
+        }).collect();
+        let return_type = goal.return_type.as_ref().map(|t| t.to_string()).unwrap_or_else(|| "Unit".to_string());
+        let mut constraints: Vec<String> = Vec::new();
+        if !goal.spec.is_empty() {
+            constraints.push(format!("spec: {}", goal.spec));
+        }
+        constraints.extend(goal.constraints.iter().cloned());
+
+        let solver: Box<dyn AiSolver> = match solver_name {
+            "stub" => {
+                eprintln!("once: WARNING: explicit --solver stub: output is a placeholder body and will be held to the full verification gate");
+                Box::new(StubAiSolver)
+            }
+            "http" => {
+                let ep = endpoint.map(|s| s.to_string())
+                    .or_else(|| std::env::var("ONCE_LLM_ENDPOINT").ok())
+                    .ok_or_else(|| anyhow::anyhow!("--solver http needs --endpoint or $ONCE_LLM_ENDPOINT"))?;
+                let mdl = model.map(|s| s.to_string())
+                    .or_else(|| std::env::var("ONCE_LLM_MODEL").ok())
+                    .unwrap_or_else(|| "default".to_string());
+                let mut http = HttpAiSolver::new(ep, mdl);
+                if let Ok(key) = std::env::var(api_key_env) {
+                    http = http.with_api_key(key);
+                }
+                Box::new(http)
+            }
+            other => anyhow::bail!("unknown --solver '{}' (expected 'stub' or 'http')", other),
+        };
+        let synth = GoalSynthesizer::with_solver(solver);
+        synth.synthesize_with_retry(&goal.name, &params, &return_type, &constraints)
+            .map_err(|e| anyhow::anyhow!("goal synthesis failed: {}", e))?
+    };
+
+    let executed = verify_goal_candidate(&goal, &candidate_source)?;
+
+    // Splice the verified candidate in place of the goal declaration.
+    let span = goal.span.ok_or_else(|| anyhow::anyhow!(
+        "goal '{}' has no source span; cannot splice (re-parse with current parser)", name))?;
+    if span.start > span.end || span.end > source.len() {
+        anyhow::bail!("goal '{}' span {:?} is outside the source file", name, span);
+    }
+    let mut output = String::with_capacity(source.len() + candidate_source.len());
+    output.push_str(&source[..span.start]);
+    output.push_str(candidate_source.trim());
+    output.push_str("\n");
+    output.push_str(&source[span.end..]);
+
+    let out_path = format!("{}.ejected.onc", file.trim_end_matches(".onc"));
+    std::fs::write(&out_path, &output).context("Failed to write ejected output")?;
+    println!("Goal '{}' verified ({} example(s) executed) and ejected to {}", name, executed, out_path);
     Ok(())
 }
 

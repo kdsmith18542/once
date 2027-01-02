@@ -6,4 +6,4 @@ edition = "2021"
 [dependencies]
 once-hir = { path = "../once-hir" }
 once-mir = { path = "../once-mir" }
-thiserror = "1.0"
+thiserror = "2.0"

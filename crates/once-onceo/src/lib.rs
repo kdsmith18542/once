@@ -5,6 +5,13 @@ use once_rinf::{RegionConstraint, RegionDag};
 use std::collections::HashMap;
 use thiserror::Error;
 
+/// Current UTC time as RFC 3339 (replaces unmaintained `chrono`).
+pub fn rfc3339_now() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_default()
+}
+
 /// Errors for .onceo object module format
 #[derive(Error, Debug, Clone)]
 pub enum OnceoError {
@@ -148,7 +155,7 @@ impl OnceoBuilder {
                 module_name,
                 version: "0.1.0".to_string(),
                 dependencies: Vec::new(),
-                compilation_time: chrono::Utc::now().to_rfc3339(),
+                compilation_time: rfc3339_now(),
                 target_architecture: "x86_64".to_string(),
                 optimization_level: "O2".to_string(),
             },
@@ -209,7 +216,7 @@ pub struct OnceoModuleHandler;
 impl OnceoModuleHandler {
     /// Write a .onceo module to a file
     pub fn write_module(module: &OnceoModule, path: &str) -> Result<(), OnceoError> {
-        let serialized = bincode::serialize(module)
+        let serialized = bincode::serde::encode_to_vec(module, bincode::config::standard())
             .map_err(|e| OnceoError::SerializationError(format!("Failed to serialize module: {}", e)))?;
         
         std::fs::write(path, serialized)
@@ -223,7 +230,7 @@ impl OnceoModuleHandler {
         let data = std::fs::read(path)
             .map_err(|e| OnceoError::IoError(format!("Failed to read module from {}: {}", path, e)))?;
         
-        let module = bincode::deserialize(&data)
+        let (module, _len) = bincode::serde::decode_from_slice(&data, bincode::config::standard())
             .map_err(|e| OnceoError::DeserializationError(format!("Failed to deserialize module: {}", e)))?;
         
         Ok(module)

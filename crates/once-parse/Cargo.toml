@@ -7,6 +7,5 @@ description = "Parser for the Once language"
 
 [dependencies]
 once-lex = { path = "../once-lex" }
-chumsky = { workspace = true }
 thiserror = { workspace = true }
 serde = { workspace = true }

@@ -11,7 +11,7 @@ use std::hash::{Hash, Hasher};
 /// A token in the Once language
 #[derive(Logos, Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[logos(skip r"[ \t\n\r]+")] // Skip whitespace
-#[logos(skip r"//[^\n]*")]   // Skip line comments
+#[logos(skip(r"//[^\n]*", allow_greedy = true))] // Skip line comments (logos 0.16)
 #[logos(skip r"/\*([^*]|\*[^/])*\*/")] // Skip block comments
 pub enum Token {
     // Keywords

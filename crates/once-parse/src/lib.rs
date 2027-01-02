@@ -65,7 +65,21 @@ pub struct FnDecl {
     pub is_public: bool,
 }
 
-/// Goal declaration for AI integration
+/// One `in(...) -> out ...` example inside a goal declaration.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct GoalExample {
+    pub inputs: Vec<Expr>,
+    pub output: Expr,
+}
+
+/// Goal declaration for AI integration (spec Part 5).
+///
+/// Preferred form carries clauses instead of a body:
+/// `goal f(x: Int) -> Int { spec: "..."; constraints: ["..."];
+///   examples: [ in(0) -> out 1, ]; }`
+/// A legacy fn-like block body is still accepted (empty fields then).
+/// `span` covers the whole declaration (byte offsets) so tooling can
+/// splice a verified implementation in place on `goal eject`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GoalDecl {
     pub name: String,
@@ -76,6 +90,9 @@ pub struct GoalDecl {
     pub body: Block,
     pub span: Option<Span>,
     pub is_public: bool,
+    pub spec: String,
+    pub constraints: Vec<String>,
+    pub examples: Vec<GoalExample>,
 }
 
 /// Function parameter
@@ -414,7 +431,7 @@ impl OnceParser {
                 Token::Impl => items.push(Item::ImplBlock(Self::parse_impl_block(&mut tokens)?)),
                 Token::Pub | Token::Export => {
                     // Consume visibility keyword, expect fn/goal
-                    let _vis_token = tokens.next().ok_or_else(|| "Expected item after visibility".to_string())?;
+                    let vis_token = tokens.next().ok_or_else(|| "Expected item after visibility".to_string())?;
                     match tokens.peek().map(|t| t.token.clone()) {
                         Some(Token::Fn) => {
                             tokens.next(); // consume fn
@@ -423,7 +440,7 @@ impl OnceParser {
                         }
                         Some(Token::Goal) => {
                             tokens.next(); // consume goal
-                            let goal_decl = Self::parse_goal_decl_after_kw(&mut tokens, true)?;
+                            let goal_decl = Self::parse_goal_decl_after_kw(&mut tokens, true, vis_token.span.start)?;
                             items.push(Item::GoalDecl(goal_decl));
                         }
                         _ => return Err("Expected fn or goal after visibility keyword".to_string()),
@@ -443,8 +460,9 @@ impl OnceParser {
                     items.push(Item::LetDecl(let_decl));
                 }
                 Token::Goal => {
-                    tokens.next(); // consume goal keyword
-                    let goal_decl = Self::parse_goal_decl_after_kw(&mut tokens, false)?;
+                    let goal_tok = tokens.next(); // consume goal keyword
+                    let decl_start = goal_tok.map(|t| t.span.start).unwrap_or(0);
+                    let goal_decl = Self::parse_goal_decl_after_kw(&mut tokens, false, decl_start)?;
                     items.push(Item::GoalDecl(goal_decl));
                 }
                 Token::Import => {
@@ -587,7 +605,7 @@ impl OnceParser {
         })
     }
 
-    fn parse_goal_decl_after_kw(tokens: &mut std::iter::Peekable<std::vec::IntoIter<TokenWithSpan>>, is_public: bool) -> Result<GoalDecl, String> {
+    fn parse_goal_decl_after_kw(tokens: &mut std::iter::Peekable<std::vec::IntoIter<TokenWithSpan>>, is_public: bool, decl_start: usize) -> Result<GoalDecl, String> {
         // goal keyword already consumed by caller
         let start_span = tokens.peek().map(|t| Span::from(t.span)).unwrap_or(Span { start: 0, end: 0, line: 0, column: 0 });
 
@@ -689,12 +707,98 @@ impl OnceParser {
         if lb.token != Token::LBrace {
             return Err("Expected '{'".to_string());
         }
-        let body = Self::parse_block_with_span(tokens, Span::from(lb.span))?;
 
-        // }
-        if !matches!(tokens.next().map(|t| t.token), Some(Token::RBrace)) {
-            return Err("Expected '}'".to_string());
-        }
+        // Clause form (spec Part 5): `spec: "..."; constraints: [...];
+        // examples: [ in(...) -> out ..., ];` — detected by a leading
+        // `spec` identifier. Otherwise fall back to a legacy block body.
+        let is_clause_form = matches!(tokens.peek().map(|t| &t.token), Some(Token::Ident(s)) if s == "spec");
+        let (mut spec, mut constraints, mut examples) = (String::new(), Vec::new(), Vec::new());
+        let (body, decl_end) = if is_clause_form {
+            let mut clause_end = 0usize;
+            loop {
+                let tok = tokens.next().ok_or_else(|| "Expected goal clause or '}'".to_string())?;
+                match tok.token {
+                    Token::RBrace => { clause_end = tok.span.end; break; }
+                    Token::Ident(clause) => {
+                        if !matches!(tokens.next().map(|t| t.token), Some(Token::Colon)) {
+                            return Err(format!("Expected ':' after goal clause '{}'", clause));
+                        }
+                        match clause.as_str() {
+                            "spec" => {
+                                spec = match tokens.next().map(|t| t.token) {
+                                    Some(Token::StringLit(s)) => s,
+                                    _ => return Err("Expected string literal after 'spec:'".to_string()),
+                                };
+                                if matches!(tokens.peek().map(|t| &t.token), Some(Token::Semicolon)) { tokens.next(); }
+                            }
+                            "constraints" => {
+                                if !matches!(tokens.next().map(|t| t.token), Some(Token::LBracket)) {
+                                    return Err("Expected '[' after 'constraints:'".to_string());
+                                }
+                                loop {
+                                    match tokens.peek().map(|t| &t.token) {
+                                        Some(Token::RBracket) => { tokens.next(); break; }
+                                        Some(Token::StringLit(_)) => {
+                                            if let Some(Token::StringLit(s)) = tokens.next().map(|t| t.token) { constraints.push(s); }
+                                            if matches!(tokens.peek().map(|t| &t.token), Some(Token::Comma)) { tokens.next(); }
+                                        }
+                                        _ => return Err("Expected string literal or ']' in constraints".to_string()),
+                                    }
+                                }
+                                if matches!(tokens.peek().map(|t| &t.token), Some(Token::Semicolon)) { tokens.next(); }
+                            }
+                            "examples" => {
+                                if !matches!(tokens.next().map(|t| t.token), Some(Token::LBracket)) {
+                                    return Err("Expected '[' after 'examples:'".to_string());
+                                }
+                                loop {
+                                    // `in` lexes as the Token::In keyword, not an identifier.
+                                    let is_example_start = matches!(tokens.peek().map(|t| &t.token), Some(Token::In))
+                                        || matches!(tokens.peek().map(|t| &t.token), Some(Token::Ident(kw)) if kw == "in");
+                                    match tokens.peek().map(|t| &t.token) {
+                                        Some(Token::RBracket) => { tokens.next(); break; }
+                                        _ if is_example_start => {
+                                            tokens.next(); // in
+                                            if !matches!(tokens.next().map(|t| t.token), Some(Token::LParen)) {
+                                                return Err("Expected '(' after 'in'".to_string());
+                                            }
+                                            let mut inputs = Vec::new();
+                                            loop {
+                                                if matches!(tokens.peek().map(|t| &t.token), Some(Token::RParen)) { tokens.next(); break; }
+                                                inputs.push(Self::parse_expr(tokens)?);
+                                                if matches!(tokens.peek().map(|t| &t.token), Some(Token::Comma)) { tokens.next(); }
+                                            }
+                                            if !matches!(tokens.next().map(|t| t.token), Some(Token::Arrow)) {
+                                                return Err("Expected '->' in goal example".to_string());
+                                            }
+                                            match tokens.next().map(|t| t.token) {
+                                                Some(Token::Ident(kw)) if kw == "out" => {}
+                                                _ => return Err("Expected 'out' in goal example".to_string()),
+                                            }
+                                            let output = Self::parse_expr(tokens)?;
+                                            examples.push(GoalExample { inputs, output });
+                                            if matches!(tokens.peek().map(|t| &t.token), Some(Token::Comma)) { tokens.next(); }
+                                        }
+                                        _ => return Err("Expected example or ']' in examples".to_string()),
+                                    }
+                                }
+                                if matches!(tokens.peek().map(|t| &t.token), Some(Token::Semicolon)) { tokens.next(); }
+                            }
+                            other => return Err(format!("Unknown goal clause '{}' (expected spec/constraints/examples)", other)),
+                        }
+                    }
+                    _ => return Err("Expected goal clause or '}'".to_string()),
+                }
+            }
+            (Block { statements: Vec::new(), span: Some(Span::from(lb.span)) }, clause_end)
+        } else {
+            let body = Self::parse_block_with_span(tokens, Span::from(lb.span))?;
+            let end_tok = tokens.next().ok_or_else(|| "Expected '}'".to_string())?;
+            if end_tok.token != Token::RBrace {
+                return Err("Expected '}'".to_string());
+            }
+            (body, end_tok.span.end)
+        };
 
         Ok(GoalDecl {
             name,
@@ -703,8 +807,11 @@ impl OnceParser {
             return_type,
             effects,
             body,
-            span: Some(start_span),
+            span: Some(Span { start: decl_start, end: decl_end, line: start_span.line, column: start_span.column }),
             is_public,
+            spec,
+            constraints,
+            examples,
         })
     }
 

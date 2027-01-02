@@ -82,7 +82,7 @@ jobs:
         run: |
           set -euo pipefail
           fail() { echo "::error::$1"; exit 1; }
-          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
             suffix=".tar.gz"
             case "$target" in
               *windows*) suffix=".zip" ;;
@@ -192,7 +192,7 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           (cd dist && sha256sum -c ../release/SHA256SUMS) || fail "Release checksum verification failed."
           files=()
-          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
             suffix=".tar.gz"
             case "$target" in
               *windows*) suffix=".zip" ;;

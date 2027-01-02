@@ -34,14 +34,12 @@ The code isn't formatted with `cargo fmt` yet and has `cargo clippy` findings, s
 
 | Workflow | When | What it does |
 | --- | --- | --- |
-| `ci.yml` | pull requests, `main` and manual dispatch | builds, tests and runs the example on Linux x64, macOS Intel and Windows (`test`); runs the benchmarks separately; builds and packages Linux x64, Windows x64, macOS x64 and macOS ARM64 archives; verifies each archive's checksum/layout and runs the packaged binary where native; the `coverage` and `Checks` jobs aggregate every platform and artifact |
-| `codeql.yml` | pull requests, `main` and weekly | scans the Rust code and the workflows |
+| `ci.yml` | pull requests, `main` and manual dispatch | builds, tests and runs the example on Linux x64, Linux ARM64, macOS Intel and Windows (`test`); runs the benchmarks separately; audits `Cargo.lock` against the RustSec database (`audit`); builds and packages Linux x64, Linux ARM64, Windows x64, macOS x64 and macOS ARM64 archives; verifies each archive's checksum/layout and runs the packaged binary where native; the `coverage` and `Checks` jobs aggregate every platform, artifact and audit |
 | `dependency-review.yml` | pull requests | rejects new dependencies with known high-severity vulnerabilities |
-| `audit.yml` | dependency changes and weekly | checks `Cargo.lock` against the RustSec database |
 | `apple-silicon.yml` | nightly and manual dispatch | runs the workspace tests, packages `aarch64-apple-darwin` and smoke-tests the packaged binary on an Apple silicon Mac |
 | `release.yml` | manual dispatch | validates a version and creates a GitHub prerelease from the CI-built, CI-verified archives for the newest `main` commit |
 
-Every action is pinned to a full commit SHA. Dependabot updates actions and crates weekly. `Checks` requires the test matrix, package jobs, cross-verification and coverage summary.
+CodeQL default setup scans the Rust and Python code and the workflow files on pushes, pull requests and weekly. Every action is pinned to a full commit SHA. Dependabot updates actions and crates weekly. `Checks` requires the test matrix, package jobs, cross-verification, coverage summary and dependency audit.
 
 Packages contain the `once` binary (`once.exe` on Windows), `README.md`, the
 MIT and Apache licences, `CHANGELOG.md` and `VERSION`, with a per-archive

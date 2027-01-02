@@ -74,5 +74,15 @@ old_cranelift.rs
 .zencoder/
 .zenflow/
 
+# CI, packaging and generated output
+/artifacts/
+/dist/
+*.ejected.onc
+
+# Local planning notes and agent instructions (private)
+/internal/
+/AGENTS.md
+/CLAUDE.md
+
 # A file that the once-std tests write
 /crates/once-std/test.txt

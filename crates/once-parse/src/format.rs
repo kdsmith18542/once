@@ -115,8 +115,62 @@ fn format_item(item: &Item, depth: usize, out: &mut String) {
             }
             out.push_str(&format!("{}}}", indent(depth)));
         }
-        Item::GoalDecl(_) => {
-            out.push_str(&format!("{}goal /* ... */ {{}}", indent(depth)));
+        Item::GoalDecl(g) => {
+            out.push_str(&format!("{}goal {}", indent(depth), g.name));
+            if !g.type_params.is_empty() {
+                out.push('<');
+                for (i, p) in g.type_params.iter().enumerate() {
+                    if i > 0 { out.push_str(", "); }
+                    out.push_str(&p.name);
+                }
+                out.push('>');
+            }
+            out.push('(');
+            for (i, p) in g.params.iter().enumerate() {
+                if i > 0 { out.push_str(", "); }
+                out.push_str(&p.name);
+                if let Some(ty) = &p.type_annotation {
+                    out.push_str(": ");
+                    format_type(ty, out);
+                }
+            }
+            out.push(')');
+            if let Some(ty) = &g.return_type {
+                out.push_str(" -> ");
+                format_type(ty, out);
+            }
+            if let Some(eff) = &g.effects {
+                for e in &eff.effects { out.push_str(&format!(" !{}", e)); }
+            }
+            if !g.spec.is_empty() || !g.constraints.is_empty() || !g.examples.is_empty() {
+                out.push_str(" {\n");
+                if !g.spec.is_empty() {
+                    out.push_str(&format!("{}    spec: \"{}\";\n", indent(depth), g.spec.replace('\\', "\\\\").replace('"', "\\\"")));
+                }
+                if !g.constraints.is_empty() {
+                    let items: Vec<String> = g.constraints.iter().map(|c| format!("\"{}\"", c.replace('\\', "\\\\").replace('"', "\\\""))).collect();
+                    out.push_str(&format!("{}    constraints: [{}];\n", indent(depth), items.join(", ")));
+                }
+                if !g.examples.is_empty() {
+                    out.push_str(&format!("{}    examples: [\n", indent(depth)));
+                    for ex in &g.examples {
+                        out.push_str(&format!("{}        in(", indent(depth)));
+                        for (i, e) in ex.inputs.iter().enumerate() {
+                            if i > 0 { out.push_str(", "); }
+                            format_expr(e, depth + 1, true, out);
+                        }
+                        out.push_str(") -> out ");
+                        format_expr(&ex.output, depth + 1, true, out);
+                        out.push_str(",\n");
+                    }
+                    out.push_str(&format!("{}    ];\n", indent(depth)));
+                }
+            } else {
+                out.push(' ');
+                format_block(&g.body, depth, false, out);
+                return;
+            }
+            out.push_str(&format!("{}}}", indent(depth)));
         }
         Item::ImportDecl(imp) => {
             out.push_str(&format!("{}import {}", indent(depth), imp.path.join("::")));

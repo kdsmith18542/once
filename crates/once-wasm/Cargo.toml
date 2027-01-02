@@ -3,6 +3,9 @@ name = "once-wasm"
 version = "0.1.0"
 edition = "2021"
 
+# This crate models capability interfaces and contracts only. Real Wasm
+# component emission is handled by CanvasContracts (wasm-encoder, wasmtime
+# validation and WIT); this crate does not depend on wasmtime.
 [dependencies]
 once-hir = { path = "../once-hir" }
 once-ty = { path = "../once-ty" }
@@ -10,8 +13,7 @@ once-rinf = { path = "../once-rinf" }
 once-onceo = { path = "../once-onceo" }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-thiserror = "1.0"
-anyhow = "1.0"
-sha2 = "0.10"
+thiserror = "2.0"
+sha2 = "0.11"
 hex = "0.4"
-chrono = { version = "0.4", features = ["serde"] }
+time = { version = "0.3", features = ["formatting"] }

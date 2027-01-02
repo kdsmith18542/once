@@ -1,4 +1,4 @@
-name: ci
+name: CI
 
 on:
   push:
@@ -24,7 +24,7 @@ jobs:
       matrix:
         # An Intel Mac, because GitHub often has no Apple silicon Mac free and cancels the job. GitHub ends Intel Macs
         # in August 2027: by then, move this to an Apple silicon label.
-        os: [ubuntu-24.04, macos-26-intel, windows-latest]
+        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-26-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -37,7 +37,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Build
         run: cargo build --workspace --all-targets --locked
       - name: Test
@@ -77,7 +77,7 @@ jobs:
           path: |
             ~/.cargo/registry
             ~/.cargo/git
-          key: cargo-${{ runner.os }}-${{ hashFiles('Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
       - name: Run the benchmarks
         run: cargo test --release --locked --test benchmark_tests -- --test-threads=1 --nocapture
 
@@ -89,6 +89,8 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
           - target: x86_64-pc-windows-msvc
             os: windows-latest
           # Both Mac builds use an Intel Mac; ci.yml says why.
@@ -151,6 +153,9 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-24.04
+            execute: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
             execute: true
           - target: x86_64-pc-windows-msvc
             os: windows-latest
@@ -271,6 +276,28 @@ jobs:
           path: artifacts/verified
           if-no-files-found: error
 
+  audit:
+    name: audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Use the latest stable Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            ~/.cargo/bin
+          key: ${{ runner.os }}-cargo-audit-${{ hashFiles('Cargo.lock') }}
+      - name: Install cargo-audit
+        run: command -v cargo-audit >/dev/null || cargo install cargo-audit --version 0.23.0 --locked
+      - name: Check dependencies
+        run: cargo audit
+
   coverage:
     name: coverage (every platform and artifact)
     needs: [test, package, cross-verify]
@@ -287,7 +314,7 @@ jobs:
         run: |
           set -euo pipefail
           status=0
-          for os in ubuntu-24.04 macos-26-intel windows-latest; do
+          for os in ubuntu-24.04 ubuntu-24.04-arm macos-26-intel windows-latest; do
             f="artifacts/once-test-${os}/tested.txt"
             if [ -f "$f" ]; then
               echo "$os: $(tr '\n' ' ' < "$f")"
@@ -296,7 +323,7 @@ jobs:
               status=1
             fi
           done
-          for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
+          for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
             suffix=".tar.gz"
             case "$target" in
               *windows*) suffix=".zip" ;;
@@ -326,11 +353,11 @@ jobs:
             echo
             echo "| Platform / target | Tests | Package | Verified |"
             echo "|---|---:|---:|---:|"
-            for os in ubuntu-24.04 macos-26-intel windows-latest; do
+            for os in ubuntu-24.04 ubuntu-24.04-arm macos-26-intel windows-latest; do
               tests=missing; [ -f "artifacts/once-test-${os}/tested.txt" ] && tests=ran
               echo "| $os | $tests | n/a | n/a |"
             done
-            for target in x86_64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
+            for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu x86_64-pc-windows-msvc x86_64-apple-darwin aarch64-apple-darwin; do
               suffix=".tar.gz"; case "$target" in *windows*) suffix=".zip" ;; esac
               pkg=missing; [ -f "artifacts/once-dist-${target}/once-${target}${suffix}" ] && pkg=built
               ver=missing; [ -f "artifacts/once-verified-${target}/verified.txt" ] && ver=verified
@@ -341,14 +368,22 @@ jobs:
 
   checks:
     name: Checks
-    needs: [coverage]
+    needs: [coverage, audit]
     if: always()
     runs-on: ubuntu-24.04
+    timeout-minutes: 5
     steps:
       - name: Require every CI gate
+        shell: bash
         env:
           COVERAGE: ${{ needs.coverage.result }}
+          AUDIT: ${{ needs.audit.result }}
         run: |
           set -euo pipefail
-          test "$COVERAGE" = "success"
-          echo "All Once tests, packages and cross-verification checks passed."
+          for result in "$COVERAGE" "$AUDIT"; do
+            if [ "$result" != "success" ]; then
+              echo "::error::A required CI job ended as '$result'"
+              exit 1
+            fi
+          done
+          echo "All Once tests, packages, cross-verification checks and audit passed."
