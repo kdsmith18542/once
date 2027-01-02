@@ -8,7 +8,7 @@ Once is an experiment in early development. The front end covers much of the gra
 - `once run` compiles a program and runs it. Programs run on Linux, macOS and Windows.
 - `print` writes a line of text. `show` turns an `Int`, `Float`, `Bool` or `Str` into text, as in `print(show(42))`.
 - The exit code is the value of `main`, or 0 when `main` returns `Unit`. `main` takes no parameters.
-- `return` leaves a function from anywhere in its body.
+- `return` leaves a function from anywhere in its body, including directly from a `match` arm (`0 => return 1`).
 - `&&` and `||` evaluate the right side only when the left side doesn't decide the result.
 - `+` joins two strings, and `==`, `!=`, `<`, `<=`, `>`, `>=` compare strings by their characters.
 - `[1, 2, 3]` makes an array. Its type is `[Int; 3]`, and arrays of different lengths have different types.
@@ -25,7 +25,6 @@ Of the files in [`examples`](../examples), `hello_world.onc`, `simple_async.onc`
 Language and code generation:
 
 - Struct fields can't be assigned to. Arrays can't be compared, joined or shown.
-- `return` is a statement, so a `match` arm needs braces around it: `0 => { return 1 }`.
 - `+`, `-`, `*` and `/` don't work on values of a type parameter. `+`, `==` and `!=` need an operand whose type is known, so a parameter may need a type annotation.
 - A `match` on numbers or strings isn't checked for missing cases unless every arm returns.
 - `%` takes only `Int` values, and a `Float` can't be passed to a generic function.

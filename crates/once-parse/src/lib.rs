@@ -1608,7 +1608,7 @@ fn parse_param(tokens: &mut std::iter::Peekable<std::vec::IntoIter<TokenWithSpan
         let start_span = Span::from(return_token.span);
 
         let value = if let Some(t) = tokens.peek() {
-            if matches!(t.token, Token::Semicolon) || matches!(t.token, Token::RBrace) {
+            if matches!(t.token, Token::Semicolon | Token::RBrace | Token::Comma) {
                 None
             } else {
                 Some(Self::parse_expr(tokens)?)
@@ -2214,7 +2214,15 @@ Ok(ReturnStmt { value, span: Some(start_span) })
                 return Err("Expected '=>' after match pattern".to_string());
             }
 
-            let body = Self::parse_expr(tokens)?;
+            let body = if matches!(tokens.peek().map(|t| &t.token), Some(Token::Return)) {
+                let stmt = Self::parse_return_stmt(tokens)?;
+                Expr::Block(
+                    Block { statements: vec![Stmt::Return(stmt)], span: None },
+                    None,
+                )
+            } else {
+                Self::parse_expr(tokens)?
+            };
             arms.push(MatchArm { pattern, guard, body });
 
             // Optional comma between arms

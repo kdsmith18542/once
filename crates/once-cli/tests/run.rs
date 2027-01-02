@@ -539,6 +539,21 @@ fn array_elements_can_be_assigned() {
     assert_fails(&immutable, "Cannot assign to 'xs'");
 }
 
+#[test]
+fn match_arms_can_return_without_braces() {
+    let output = run(r#"fn classify(n: Int) -> Int {
+        match n {
+            0 => return 10,
+            1 => return 20,
+            _ => 30
+        }
+    }
+    fn main() -> Unit {
+        print(show(classify(0)) + " " + show(classify(1)) + " " + show(classify(2)))
+    }"#);
+    assert_runs(&output, "10 20 30\n", 0);
+}
+
 // Verified goals
 
 const GOAL_FACTORIAL: &str = r#"goal factorial(n: Int) -> Int {
